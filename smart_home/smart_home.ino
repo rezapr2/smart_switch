@@ -1,820 +1,672 @@
+// Gold Atlas smart home relay controller (ESP8266). See README.md.
+
 #include <ESP8266WiFi.h>
-#include <ArduinoJson.h>
-#include <DNSServer.h>
-#include "ESPAsyncTCP.h"
-#include "ESPAsyncWebServer.h"
-
-// Include the mDNS library
-#include <ESP8266mDNS.h> 
-
-// TaskScheduler Library
-#include <TaskScheduler.h>
-
-// SPIFFS Library
 #include <FS.h>
-
-//DataBase Library
-#include "Arduino.h"
-#include <EDB.h>
-#define TABLE_SIZE 8192
-#define RECORDS_TO_CREATE 10
-
-
-// int Timer for light 5 min
-int timerEN = 0;
-#define TIMER_INTERVAL_MS       1000
-#include "ESP8266TimerInterrupt.h"
-volatile bool statusLed = false;
-volatile uint32_t lastMillis = 0;
-ESP8266Timer ITimer;
-
-
-
-const char* db_name = "/db/scenario.db";
-File dbFile;
-struct ScenarioEvent {
-  unsigned int rt; // RunTime ScenarioEvent (unix in type1 and hourminute in type2)
-  short int tp; // ScenarioEvent Type (1 run once in future && 2 run reaptly)
-  short int rp; // ScenarioEvent Repeat Type (0 once & 1 daily)
-  char rl[64]; // ScenarioEvent Relays Status
-}
-scenarioEvent;
-
-// RTC 
 #include <Wire.h>
-#include <Sodaq_DS3231.h> 
-DateTime now; 
-unsigned int currentunix;
-unsigned short int currenttime;
 
-// Used Pins 
-const int SER_Pin = 13;   //pin 14 on the 75HC595 DS SER (Serial Input) // در بردهای مشکی 0 است
-const int RCLK_Pin = 12;  //pin 12 on the 75HC595 RCLK (Register Clock / Latch)
-const int SRCLK_Pin = 14; //pin 11 on the 75HC595 SRCLK (Shift Register Clock)
-const int LED_Pin = 2; //pin to led (active on low)
-const int SW_Pin = 3; //pin from swich key for custom commands
+#include <ArduinoJson.h>
+#include <EDB.h>
+#include <ESPAsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <Sodaq_DS3231.h>
 
-// Relay Variables
-int RL_MDL = 1; // Relay Modules Count
-int RL_NUM = 8; // Relays Count
+#include <memory>
 
+#include "logic.h"
 
-// Global Config variables
-struct Config
-{
-  char anm[64];
-  char anp[64];
-  char wnm[64];
-  char wnp[64];
-  char registers[64];
-  int cmp;
-};
-bool timeconfig = false;
-bool configed = false;
-IPAddress local_IP(192, 168, 2, 1);
-IPAddress gateway(192, 168, 2, 1);
-IPAddress subnet(255, 255, 255, 0);
-const char *configfile = "/system/config.txt";
-Config config; // <- global configuration object
-
-//Serial Output
 #define DEBUG 1
+#define LOG(...) do { if (DEBUG) Serial.printf(__VA_ARGS__); } while (0)
 
-// Create AsyncWebServer object on port 80
+// ---- Board ------------------------------------------------------------------
+
+// Build with -DBLACK_BOARD=1 for the black boards (see README.md).
+#ifndef BLACK_BOARD
+#define BLACK_BOARD 0
+#endif
+
+const int SER_Pin = BLACK_BOARD ? 0 : 13;  // 74HC595 pin 14: serial data
+const int RCLK_Pin = 12;                   // 74HC595 pin 12: latch
+const int SRCLK_Pin = 14;                  // 74HC595 pin 11: shift clock
+const int LED_Pin = 2;                     // active low
+const int SW_Pin = 3;                      // button to ground (shared with serial RX)
+
+// ---- Settings ---------------------------------------------------------------
+
+const int AUTO_OFF_RELAY = 8;  // this relay switches itself off...
+const uint32_t AUTO_OFF_MS = 5UL * 60UL * 1000UL;  // ...after this long
+
+const unsigned long TABLE_SIZE = 8192;
+const char *const DB_FILE = "/db/scenario.db";
+const char *const CONFIG_FILE = "/system/config.txt";
+const char *const CONFIG_TEMP_FILE = "/system/config.new";
+
+const IPAddress AP_IP(192, 168, 2, 1);
+const IPAddress AP_SUBNET(255, 255, 255, 0);
+
+struct Config {
+  char anm[33];  // access point name
+  char anp[64];  // access point password
+  char wnm[33];  // home Wi-Fi name, empty if unused
+  char wnp[65];  // home Wi-Fi password
+  char acp[64];  // API access password, empty = open API
+  char mbl[21];  // owner's mobile number
+  int cmp;       // total relay modules
+};
+
+// SPIFFS is kept, despite its deprecation, so that devices already installed
+// keep their settings and schedules when updated.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+fs::FS &storage = SPIFFS;
+#pragma GCC diagnostic pop
+
+// ---- State ------------------------------------------------------------------
+//
+// Web handlers run between (and, when flash access yields, during) the steps of
+// loop(), and must not block. They only validate, update plain variables and
+// queue work; loop() does everything involving flash, I2C or restarts.
+
 AsyncWebServer server(80);
+Config config = {};
+bool configured = false;
 
+bool relays[MAX_RELAYS] = {};
+int relayCount = RELAYS_PER_MODULE;
+volatile bool relaysChanged = false;
+volatile bool autoOffArmed = false;
+volatile uint32_t autoOffStart = 0;
 
-// Reset Switch Varibles
-unsigned long swnowMillis;
-unsigned long pushedMillis;
-byte currentButtonState;
-long debouncing_time = 50; //Debouncing Time in Milliseconds
-volatile unsigned long last_micros;
-boolean previousState = HIGH;
- 
-// Checks if switch was pressed, run custom commands
-ICACHE_RAM_ATTR void detectsSWpressed() {
-  currentButtonState = digitalRead(SW_Pin);
-  swnowMillis = millis();  //get the current "time" 
-  if(((long)(micros() - last_micros) >= debouncing_time * 1000) && (currentButtonState != previousState)) {
-    if (currentButtonState == LOW ){
-        Serial.println("SW Pressed!!!");
-        pushedMillis = swnowMillis;
-    }
-    else{
-      if (swnowMillis - pushedMillis < 10000) 
-      {
-           Serial.println("Reset device");
-           ESP.restart();
-      }
-      else{
-           Serial.println("Restart Factory");
-           ResetFactory();
-      }
-    } 
-    previousState = currentButtonState;          // store switch state
-    last_micros = micros();
-  }
-     
-}
+DateTime clockNow;
+bool clockValid = false;
+bool setClockPending = false;
+DateTime setClockTo;
 
-// The read and write handlers for using the SPIFFS Library
-inline void writer (unsigned long address, const byte* data, unsigned int recsize) {
+bool saveConfigPending = false;
+Config configToSave;
+uint32_t saveConfigAt = 0;
+
+Button button;
+
+// ---- Schedule storage -------------------------------------------------------
+
+File dbFile;
+bool dbReady = false;
+volatile bool storageBusy = false;  // loop() is using flash: handlers must not
+
+struct StorageLock {
+  StorageLock() { storageBusy = true; }
+  ~StorageLock() { storageBusy = false; }
+};
+
+void dbWrite(unsigned long address, const byte *data, unsigned int size) {
   dbFile.seek(address, SeekSet);
-  dbFile.write(data, recsize);
+  dbFile.write(data, size);
   dbFile.flush();
 }
-inline void reader (unsigned long address, byte* data, unsigned int recsize) {
+
+void dbRead(unsigned long address, byte *data, unsigned int size) {
+  memset(data, 0, size);
   dbFile.seek(address, SeekSet);
-  dbFile.read(data, recsize);
-}
-EDB db(&writer, &reader);
-
-
-// Callback methods prototypes
-void runledCallback();
-void runscenarioCallback();
-void scenarioloopCallback();
-void updateDdnsCallback();
-void setregloopCallback();
-void writeRegisters();
-//Tasks
-Scheduler runner;
-Task runled(400, 10, &runledCallback, &runner,true);
-Task runscenario(TASK_MINUTE, TASK_FOREVER , &runscenarioCallback, &runner,false);
-Task updateDdns(TASK_MINUTE, TASK_FOREVER , &updateDdnsCallback, &runner,false);
-Task scenarioloop(TASK_IMMEDIATE , 50, &scenarioloopCallback, &runner);
-Task setregloop(TASK_IMMEDIATE , 50, &setregloopCallback, &runner, false, NULL , &writeRegisters);
-void updateDdnsCallback(){
-  if (DEBUG == 1)Serial.println("Update IP");
-  
-}
-void runscenarioCallback() {
-    if (DEBUG == 1)Serial.println("Run Scenario Callback");
-    get_current_time();
-    scenarioloop.restart();
-
+  dbFile.read(data, size);
 }
 
-void setregloopCallback() {
-    int i = setregloop.getRunCounter() -1;
-    if(scenarioEvent.rl[i] == '1'){
-            setRegisterPin(i, 1);
-            if (DEBUG == 1)Serial.println("set on");
-    }
-    if(scenarioEvent.rl[i] == '0'){
-            setRegisterPin(i, 0);
-    } 
+EDB db(&dbWrite, &dbRead);
+
+enum ScheduleAction : uint8_t { SCHEDULE_ADD, SCHEDULE_UPDATE, SCHEDULE_DELETE, SCHEDULE_CLEAR };
+
+struct ScheduleChange {
+  ScheduleAction action;
+  unsigned long id;
+  ScenarioEvent event;
+};
+
+const uint8_t MAX_CHANGES = 8;
+ScheduleChange changes[MAX_CHANGES];
+volatile uint8_t changeCount = 0;
+
+bool openExistingDatabase() {
+  dbFile = storage.open(DB_FILE, "r+");
+  if (!dbFile) return false;
+  if (dbFile.size() >= sizeof(EDB_Header) && db.open(0) == EDB_OK &&
+      db.limit() == (TABLE_SIZE - sizeof(EDB_Header)) / sizeof(ScenarioEvent) &&
+      dbFile.size() >= sizeof(EDB_Header) + db.count() * sizeof(ScenarioEvent))
+    return true;
+  dbFile.close();
+  return false;
 }
 
-void scenarioloopCallback() {
-    if (DEBUG == 1)Serial.println("scenarioloopCallback");
-    int i = scenarioloop.getRunCounter();
-
-
-       
-        EDB_Status result = db.readRec(i, EDB_REC scenarioEvent);
-        if (result == EDB_OK)
-        {
-            if(scenarioEvent.tp == 1){
-                if(currentunix >= scenarioEvent.rt){
-                  Serial.println(F("run unix scenario"));
-                  /* Copies contents of scenarioEvent.rl to config.registers */
-                  setregloop.restart();
-                  deleteOneRecord(i);
-                }
-            }
-            if(scenarioEvent.tp == 2){
-                if((currenttime >= scenarioEvent.rt) && (currenttime-scenarioEvent.rt <= 1)){
-                  Serial.println(F("run time scenario"));
-                  /* Copies contents of scenarioEvent.rl to config.registers */
-                  setregloop.restart();
-                  if(scenarioEvent.rp == 0){
-                    deleteOneRecord(i);
-                  }
-                }
-            }
-            
-        }
-        else printError(result);
-
-}
-
-void runledCallback() {
-    digitalWrite(LED_Pin, !(digitalRead(LED_Pin)));  //Invert Current State of LED  
-    if (runled.isLastIteration()) {
-        digitalWrite(LED_Pin, HIGH);
-    }
-}
-
-void ICACHE_RAM_ATTR TimerHandler()
-{
-  static bool started = false;
-
-  if (!started)
-  {
-    started = true;
+// Never fatal: without a database the device still works, just without schedules.
+void openDatabase() {
+  if (storage.exists(DB_FILE)) {
+    dbReady = openExistingDatabase();
+    if (dbReady) return;
+    LOG("Schedule database is damaged, recreating it\n");
+    storage.remove(DB_FILE);
   }
-if(timerEN == 1){
-  if(lastMillis == 0){
-    timerEN = 0 ;
-    setOutputsOn("8", LOW);
-  }
-  Serial.println(lastMillis);
-  lastMillis = lastMillis - 1;
-}
+  dbFile = storage.open(DB_FILE, "w+");
+  dbReady = dbFile && db.create(0, TABLE_SIZE, sizeof(ScenarioEvent)) == EDB_OK;
+  if (!dbReady) LOG("Could not create the schedule database\n");
 }
 
-
-void setup()
-{
-  // put your setup code here, to run once:
-  Serial.begin(115200);
-  delay(10);
-
-  
-  
-  pinMode(SER_Pin, OUTPUT);
-  pinMode(RCLK_Pin, OUTPUT);
-  pinMode(SRCLK_Pin, OUTPUT);
-  pinMode(LED_Pin, OUTPUT);
-  digitalWrite(LED_Pin, LOW);
-
-  //reset all register pins
-  clearRegisters();
-  writeRegisters();
-
-
-  // PIR Motion Sensor mode INPUT_PULLUP
-  pinMode(SW_Pin, INPUT_PULLUP);
-  // Set motionSensor pin as interrupt, assign interrupt function and set RISING mode
-  attachInterrupt(digitalPinToInterrupt(SW_Pin), detectsSWpressed, CHANGE);
-
-  if (SPIFFS.begin() == false)
-  {
-    if (DEBUG == 1)Serial.println("Failed file mount system");
+bool deleteSchedule(unsigned long id) {
+  if (db.deleteRec(id) == EDB_OK) return true;
+  // Could not remove it (low memory): at least make sure it never runs again.
+  ScenarioEvent event;
+  if (db.readRec(id, EDB_REC event) == EDB_OK) {
+    event.tp = SCENARIO_DISABLED;
+    db.updateRec(id, EDB_REC event);
   }
-  else
-  {
-    if (DEBUG == 1)Serial.println("file system was mounted successfully");
-    FSInfo fs_info;
-    if (DEBUG == 1)SPIFFS.info(fs_info);
-    if (DEBUG == 1)printf("SPIFFS: %lu of %lu bytes used.\n",
-                            fs_info.usedBytes, fs_info.totalBytes);
+  return false;
+}
 
-    String str = "";
-    Dir dir = SPIFFS.openDir("/");
-    while (dir.next())
-    {
-      str += dir.fileName();
-      str += " / ";
-      str += dir.fileSize();
-      str += "\r\n";
-    }
-    if (DEBUG == 1)Serial.print(str);
-
-    //SPIFFS.remove(configfile);
-
-    if (SPIFFS.exists(configfile))
-    {
-      configed = true;
-      //file exists, reading and loading
-      if (DEBUG == 1)Serial.println("reading config file");
-      loadConfiguration(configfile, config);
-
-      RL_MDL = config.cmp;
-      RL_NUM = RL_MDL * 8;
-
-      // Dump config file
-      Serial.println(F("Print config file..."));
-      printFile(configfile);
-      if (DEBUG == 1)Serial.println(config.anm);
-      if (DEBUG == 1)Serial.println(config.anp);
-      if (String(config.wnm) == "no") {
-        if (DEBUG == 1)Serial.println("wifi modem not set yet");
+void applyScheduleChanges() {
+  while (changeCount > 0) {
+    ScheduleChange change = changes[0];
+    if (dbReady) {
+      StorageLock lock;
+      switch (change.action) {
+        case SCHEDULE_ADD: db.appendRec(EDB_REC change.event); break;
+        case SCHEDULE_UPDATE: db.updateRec(change.id, EDB_REC change.event); break;
+        case SCHEDULE_DELETE: deleteSchedule(change.id); break;
+        case SCHEDULE_CLEAR: db.clear(); break;
       }
-      else {
-        if (DEBUG == 1)Serial.println("wifi modem set");
-        if (DEBUG == 1)Serial.println(String(config.wnm));
-        WiFi.mode(WIFI_AP_STA);
-        WiFi.begin(config.wnm, config.wnp);
-        if (WiFi.waitForConnectResult() != WL_CONNECTED) {
-          Serial.println(F("WiFi Failed!"));
-        } else {
-          Serial.println(F("WiFi Connected!"));
-          
-          updateDdns.enable();
-          Serial.printf("\nSTA: %s (dns: %s / %s)\n",
-                WiFi.localIP().toString().c_str(),
-                WiFi.dnsIP(0).toString().c_str(),
-                WiFi.dnsIP(1).toString().c_str());
-        }
-      }
-
-
     }
-    else
-    {
-      configed = false;
-      if (DEBUG == 1)
-        Serial.println(F("Without config file"));
-      String ssid = "GoldAtlas_" + String(ESP.getChipId());
-      strlcpy(config.anm,   // <- destination
-              ssid.c_str(), // <- source
-              sizeof(config.anm));
-      WiFi.mode(WIFI_AP);
-    }
-
-    if (SPIFFS.exists(db_name)) {
-
-        dbFile = SPIFFS.open(db_name, "r+");
-
-        if (dbFile) {
-            Serial.print("Opening current table... ");
-            EDB_Status result = db.open(0);
-            if (result == EDB_OK) {
-                Serial.println("DONE");
-                if(db.count() > 0){
-                  scenarioloop.setIterations(db.count());
-                  runscenario.enable();
-                }
-            } else {
-                Serial.println("ERROR");
-                Serial.println("Did not find database in the file " + String(db_name));
-                Serial.print("Creating new table... ");
-                db.create(0, TABLE_SIZE, (unsigned int)sizeof(scenarioEvent));
-                Serial.println("DONE");
-                return;
-            }
-        } else {
-            Serial.println("Could not open file " + String(db_name));
-            return;
-        }
-    } else {
-        Serial.print("Creating table... ");
-        // create table at with starting address 0
-        dbFile = SPIFFS.open(db_name, "w+");
-        db.create(0, TABLE_SIZE, (unsigned int)sizeof(scenarioEvent));
-        Serial.println("DONE");
-    }
-
+    // Handlers may have queued more at the end during the flash access.
+    for (uint8_t i = 1; i < changeCount; i++) changes[i - 1] = changes[i];
+    changeCount = changeCount - 1;
   }
-  if (DEBUG == 1)Serial.println(config.anm);
-  if (DEBUG == 1)Serial.println(config.anp);
-  WiFi.softAPConfig(local_IP, gateway, subnet);
-  WiFi.softAP(config.anm, config.anp);
-  delay(500); // Without delay I've seen the IP address blank
-  Serial.println(F("AP IP address: "));
-  Serial.println(WiFi.softAPIP());
+}
 
-  // Route for root / web page
-  server.on("/", HTTP_ANY, [](AsyncWebServerRequest * request) {
-    Serial.println(F("Handle root"));
-    request->send(200, "text/html", "<!DOCTYPE html><html class='no-js'><head><meta charset='utf-8'><meta http-equiv='X-UA-Compatible' content='IE=edge'><title>Gold Atlas</title><meta name='viewport' content='width=device-width, initial-scale=1'></head><body><section id='root'></section><script type='text/javascript' src='main.js'></script></body></html>");
-  });
-  // respond to GET requests on URL /heap
-  server.on("/heap", HTTP_GET, [](AsyncWebServerRequest * request) {
-    request->send(200, "text/plain", String(ESP.getFreeHeap()));
-  });
-  // respond to GET requests on Config
-  server.on("/config", HTTP_GET, [](AsyncWebServerRequest * request) {
-    request->send(200, "application/json", String(configed));
-  });
-  // respond to command requests
-  server.on("/command", HTTP_ANY, [](AsyncWebServerRequest * request) {
+// Evaluates every schedule once per clock minute.
+void runSchedules() {
+  static uint32_t lastMinute = 0;
+  if (!dbReady || !clockValid) return;
+  uint32_t epoch = clockNow.getEpoch();
+  if (epoch / 60 == lastMinute) return;
+  lastMinute = epoch / 60;
+  uint32_t hhmm = toHhmm(clockNow.hour(), clockNow.minute());
 
-    Serial.println(F("Handle Command"));
-    // Validate parameters
-    if (!request->hasArg("action")  || request->arg("action") == NULL ) {
-      request->send(400, "text/plain", "400: Invalid Request");         // The request is invalid, so send HTTP status 400
-      return;
-    }
-    // Get the parameters: pin and value
-    String action = request->arg("action");
-    String value = request->arg("value");
-    if (action == "set_on") {
-      if (value == "all") {
-        if (DEBUG == 1)Serial.println("onrelay all");
-        highRegisters();
-      }else{
-        if (DEBUG == 1)Serial.println("onrelay" + value);
-        setOutputsOn(value, HIGH);
-        if(value == "8"){
-          timerEN = 1;
-          if (ITimer.attachInterruptInterval(TIMER_INTERVAL_MS * 1000, TimerHandler)){
-          lastMillis = 300;
-          }
-        }
+  StorageLock lock;
+  unsigned long id = 1;
+  while (id <= db.count()) {
+    ScenarioEvent event;
+    if (db.readRec(id, EDB_REC event) != EDB_OK) break;
+    if (isDue(event, epoch, hhmm)) {
+      LOG("Running schedule %lu\n", id);
+      for (int i = 0; i < relayCount; i++) {
+        if (event.rl[i] == '\0') break;
+        if (event.rl[i] == '1') setRelay(i, true);
+        if (event.rl[i] == '0') setRelay(i, false);
       }
-      request->send(200, "text/plain", "true");
+      // Deleting moves the following schedules down, so `id` is then the next one.
+      if (runsOnlyOnce(event) && deleteSchedule(id)) continue;
     }
-    else if (action == "set_off") {
-      if (value == "all") {
-        clearRegisters();
-      }
-      else {
-        setOutputsOn(value, LOW);
-        if(value == "8"){
-          timerEN = 0;
-          if (ITimer.attachInterruptInterval(TIMER_INTERVAL_MS * 1000, TimerHandler)){
-          lastMillis = 0;
-          }
-        }
-      }
-      request->send(200, "text/plain", "true");
-      if (DEBUG == 1)Serial.println("offrelay");
-    }
-    else if(action == "get_device_time") {
-      String type = request->arg("type");
-      String devicetime = "";
-      now = rtc.now();
-        if (type == "unix") {
-            devicetime = String(now.getEpoch());
-            request->send(200, "application/json", devicetime);   // send unixtime
-        }
-        if (type == "date") {
-            devicetime = String(now.year())+"/"+String(now.month())+"/"+String(now.date())+"-"+String(now.hour())+":"+String(now.minute());
-            request->send(200, "application/json", devicetime);   // send unixtime
-
-        }
-      if (DEBUG == 1)Serial.println("Run get_device_time ");
-      if (DEBUG == 1)Serial.print(devicetime);
-    }
-    else if (action == "set_datetime") {
-        String year = request->arg("year");
-        String month = request->arg("month");
-        String day = request->arg("day");
-        String hour = request->arg("hour");
-        String minute = request->arg("minute"); 
-        String second = request->arg("second"); 
-        if (DEBUG == 1)Serial.println("set date time");
-        setDateTime(year.toInt(),month.toInt(),day.toInt(),hour.toInt(),minute.toInt(),second.toInt());
-        request->send(200, "text/plain", "true");
+    id++;
   }
-    request->send(200, "text/plain", "not do any commadnd");         // The request is invalid, so send HTTP status 400
+}
+
+// ---- Relays -----------------------------------------------------------------
+
+void setRelay(int index, bool on) {
+  if (index < 0 || index >= relayCount) return;
+  relays[index] = on;
+  if (index == AUTO_OFF_RELAY - 1) {
+    autoOffArmed = on;
+    autoOffStart = millis();
+  }
+  relaysChanged = true;
+}
+
+// Always shifts out every possible module, so none is left with stale outputs.
+void writeRelays() {
+  digitalWrite(RCLK_Pin, LOW);
+  for (int i = MAX_RELAYS - 1; i >= 0; i--) {
+    digitalWrite(SRCLK_Pin, LOW);
+    digitalWrite(SER_Pin, relays[i] ? HIGH : LOW);
+    delayMicroseconds(1);
+    digitalWrite(SRCLK_Pin, HIGH);
+    delayMicroseconds(1);
+  }
+  digitalWrite(RCLK_Pin, HIGH);
+}
+
+void updateRelays() {
+  if (autoOffArmed && millis() - autoOffStart >= AUTO_OFF_MS) setRelay(AUTO_OFF_RELAY - 1, false);
+  if (relaysChanged) {
+    relaysChanged = false;
+    writeRelays();
+  }
+}
+
+// ---- Clock ------------------------------------------------------------------
+
+void readClock() {
+  clockNow = rtc.now();
+  clockValid = isValidDateTime(clockNow.year(), clockNow.month(), clockNow.date(),
+                               clockNow.hour(), clockNow.minute(), clockNow.second());
+}
+
+void updateClock() {
+  static uint32_t lastRead = 0;
+  if (setClockPending) {
+    setClockPending = false;
+    rtc.setDateTime(setClockTo);
+  } else if (millis() - lastRead < 1000) {
     return;
-  });
-  server.on("/db", HTTP_ANY, [](AsyncWebServerRequest * request) {
-      Serial.println(F("Handle DB Command"));
-      // Validate parameters
-      if (!request->hasArg("action")  || request->arg("action") == NULL ) {
-        request->send(400, "text/plain", "400: Invalid Request");         // The request is invalid, so send HTTP status 400
-        return;
-      }
-
-      // Get the parameters: pin and value
-    String action = request->arg("action");
-    if (action == "appendScenario") {
-      scenarioEvent.rt = request->arg("rt").toInt();
-      scenarioEvent.tp = request->arg("tp").toInt(); 
-      scenarioEvent.rp = request->arg("rp").toInt(); 
-      strcpy(scenarioEvent.rl, request->arg("rl").c_str()); 
-      appendScenario();
-    }
-    else if (action == "recordLimit") {
-      recordLimit();
-    }
-    else if (action == "deleteOneRecord") {
-      // deleteOneRecord(id);
-    }
-    else if (action == "deleteAll") {
-      deleteAll();
-    }
-    else if (action == "countRecords") {
-      countRecords();
-    }
-    else if (action == "selectAll") {
-      selectAll();
-    }
-    else if (action == "selectRec") {
-      //selectRec(id);
-    }
-    else if (action == "updateOneRecord") {
-      //updateOneRecord(id);
-    }
-    else if (action == "insertOneRecord") {
-      //insertOneRecord(id);
-    }
-    
-    request->send(200, "text/plain", "true");
-
-
-  });
-
-
-  // Get config data and save them to config file
-  server.on("/configsave", HTTP_ANY, [](AsyncWebServerRequest * request) {
-    const char *configfile = "/system/config.txt";
-
-    int paramsNr = request->params();
-
-    SPIFFS.remove(configfile);
-
-    // Open file for writing
-    File file = SPIFFS.open(configfile, "w");
-    if (!file)
-    {
-      Serial.println(F("Failed to create file"));
-      return;
-    }
-
-    StaticJsonDocument<256> doc;
-
-    Serial.println(paramsNr);
-
-    for (int i = 0; i < paramsNr; i++)
-    {
-      // Set the values in the document
-      AsyncWebParameter *p = request->getParam(i);
-      Serial.print("Param name: ");
-      Serial.println(p->name());
-      Serial.print("Param value: ");
-      Serial.println(p->value());
-      Serial.println("------");
-      doc[p->name()] = p->value();
-    }
-
-    // Serialize JSON to file
-    if (serializeJson(doc, file) == 0)
-    {
-      Serial.println(F("Failed to write to file"));
-    }
-
-    // Close the file
-    file.close();
-    request->send(200, "text/plain", "config file created");
-
-    Serial.println("Rebooting...");
-    delay(100);
-    ESP.restart();
-  });
-
-  // Server with different default file
-  server.serveStatic("/", SPIFFS, "/dist/").setDefaultFile("index.html");
-  server.begin();
-  Wire.begin();
-  rtc.begin();
-  setregloop.setIterations(RL_NUM);
-  runner.startNow();  // set point-in-time for scheduling start
-
+  }
+  lastRead = millis();
+  readClock();
 }
-// Loads the configuration from a file
-void loadConfiguration(const char *filename, Config &config)
-{
-  // Open file for reading
-  File file = SPIFFS.open(filename, "r");
 
-  // Allocate a temporary JsonDocument
-  // Don't forget to change the capacity to match your requirements.
-  // Use arduinojson.org/v6/assistant to compute the capacity.
-  StaticJsonDocument<512> doc;
+// ---- Configuration ----------------------------------------------------------
 
-  // Deserialize the JSON document
+bool hasLength(const char *s, size_t min, size_t max) {
+  size_t length = strlen(s);
+  return length >= min && length <= max;
+}
+
+bool readConfigFile(const char *path) {
+  File file = storage.open(path, "r");
+  if (!file) return false;
+  JsonDocument doc;
   DeserializationError error = deserializeJson(doc, file);
-  if (error)
-    Serial.println(F("Failed to read file, using default configuration"));
-
-  // Copy values from the JsonDocument to the Config
-  strlcpy(config.anm,                 // <- destination
-          doc["anm"] | "no", // <- source
-          sizeof(config.anm));        // <- destination's capacity
-  // Copy values from the JsonDocument to the Config
-  strlcpy(config.anp,                 // <- destination
-          doc["anp"] | "no", // <- source
-          sizeof(config.anp));
-  // Copy values from the JsonDocument to the Config
-  strlcpy(config.wnm,                 // <- destination
-          doc["wnm"] | "no", // <- source
-          sizeof(config.wnm));
-
-  // Copy values from the JsonDocument to the Config
-  strlcpy(config.wnp,                 // <- destination
-          doc["wnp"] | "no", // <- source
-          sizeof(config.wnp));
-
-  config.cmp = doc["cmp"];
-
-  // Close the file (Curiously, File's destructor doesn't close the file)
   file.close();
+  if (error) return false;
+
+  Config c = {};
+  strlcpy(c.anm, doc["anm"] | "", sizeof(c.anm));
+  strlcpy(c.anp, doc["anp"] | "", sizeof(c.anp));
+  strlcpy(c.wnm, doc["wnm"] | "", sizeof(c.wnm));
+  strlcpy(c.wnp, doc["wnp"] | "", sizeof(c.wnp));
+  strlcpy(c.acp, doc["acp"] | "", sizeof(c.acp));
+  strlcpy(c.mbl, doc["mbl"] | "", sizeof(c.mbl));
+  c.cmp = clampModules(doc["cmp"].as<long>());  // a string in older files
+  if (strcmp(c.wnm, "no") == 0) c.wnm[0] = '\0';
+
+  // Without a usable access point the device would be unreachable.
+  if (!hasLength(c.anm, 1, 32) || !hasLength(c.anp, 8, 63)) return false;
+  config = c;
+  return true;
 }
 
-// Prints the content of a file to the Serial
-void printFile(const char *filename)
-{
-  // Open file for reading
-  File file = SPIFFS.open(filename, "r");
-  if (!file)
-  {
-    Serial.println(F("Failed to read file"));
+// Writes a new file before replacing the old one, so that losing power midway
+// leaves one of the two readable.
+bool writeConfigFile(const Config &c) {
+  StorageLock lock;
+  JsonDocument doc;
+  doc["anm"] = c.anm;
+  doc["anp"] = c.anp;
+  if (c.wnm[0]) {
+    doc["wnm"] = c.wnm;
+    doc["wnp"] = c.wnp;
+  }
+  doc["acp"] = c.acp;
+  doc["mbl"] = c.mbl;
+  doc["cmp"] = c.cmp;
+
+  File file = storage.open(CONFIG_TEMP_FILE, "w");
+  if (!file) return false;
+  size_t expected = measureJson(doc);
+  size_t written = serializeJson(doc, file);
+  file.close();
+  if (written != expected) return false;
+  storage.remove(CONFIG_FILE);
+  return storage.rename(CONFIG_TEMP_FILE, CONFIG_FILE);
+}
+
+void saveConfigIfRequested() {
+  if (!saveConfigPending || millis() - saveConfigAt < 1500) return;  // let the reply go out
+  saveConfigPending = false;
+  if (!writeConfigFile(configToSave)) {
+    LOG("Could not save the configuration\n");
     return;
   }
-
-  // Extract each characters by one by one
-  while (file.available())
-  {
-    Serial.print((char)file.read());
-  }
-  Serial.println();
-
-  // Close the file
-  file.close();
-}
-
-void ResetFactory()
-{
-  SPIFFS.remove(configfile);
-  SPIFFS.remove(configfile);
+  LOG("Configuration saved, restarting\n");
   ESP.restart();
 }
 
-
-// Shift Register Output Status
-//set all register pins to LOW
-void clearRegisters() {
-  for (int i = RL_NUM - 1; i >=  0; i--) {
-    config.registers[i] = LOW;
-  }
-  writeRegisters();
+void factoryReset() {
+  LOG("Factory reset\n");
+  StorageLock lock;
+  if (dbFile) dbFile.close();
+  storage.remove(CONFIG_FILE);
+  storage.remove(CONFIG_TEMP_FILE);
+  storage.remove(DB_FILE);
+  ESP.restart();
 }
 
-//set all register pins to HIGH
-void highRegisters() {
-  for (int i = RL_NUM - 1; i >=  0; i--) {
-    config.registers[i] = HIGH;
+void checkButton() {
+  switch (button.update(digitalRead(SW_Pin) == LOW, millis())) {
+    case Button::SHORT_PRESS: ESP.restart(); break;
+    case Button::LONG_PRESS: factoryReset(); break;
+    case Button::NONE: break;
   }
-  writeRegisters();
 }
 
-//Set and display registers
-//Only call AFTER all values are set how you would like (slow otherwise)
-void writeRegisters() {
+// ---- Web API ----------------------------------------------------------------
 
+void reply(AsyncWebServerRequest *request, int code, const String &text) {
+  request->send(code, "text/plain", text);
+}
+
+bool isFromForeignWebPage(AsyncWebServerRequest *request) {
+  const String &host = request->host();
+  return isForeignWebPage(request->header("Origin").c_str(), host.c_str()) ||
+         isForeignWebPage(request->header("Referer").c_str(), host.c_str());
+}
+
+bool hasAccessPassword(AsyncWebServerRequest *request) {
+  return secretsMatch(config.acp, request->header("X-Access-Key").c_str()) ||
+         secretsMatch(config.acp, request->arg("key").c_str());
+}
+
+// Replies and returns false if the request must not be carried out.
+bool authorize(AsyncWebServerRequest *request) {
+  if (config.acp[0]) {
+    if (hasAccessPassword(request)) return true;
+    reply(request, 401, "401: Access password required");
+    return false;
+  }
+  if (isFromForeignWebPage(request)) {
+    reply(request, 403, "403: Forbidden");
+    return false;
+  }
+  return true;
+}
+
+void sendStatus(AsyncWebServerRequest *request) {
+  char states[MAX_RELAYS + 1];
+  for (int i = 0; i < relayCount; i++) states[i] = relays[i] ? '1' : '0';
+  states[relayCount] = '\0';
+  uint32_t elapsed = millis() - autoOffStart;
+
+  JsonDocument doc;
+  doc["relays"] = states;
+  doc["count"] = relayCount;
+  doc["auto_off"] = autoOffArmed && elapsed < AUTO_OFF_MS ? (AUTO_OFF_MS - elapsed) / 1000 : 0;
+  doc["time"] = clockNow.getEpoch();
+  doc["time_valid"] = clockValid;
+  doc["wifi"] = WiFi.status() == WL_CONNECTED;
+  doc["ip"] = WiFi.localIP().toString();
+  doc["heap"] = ESP.getFreeHeap();
+  String json;
+  serializeJson(doc, json);
+  request->send(200, "application/json", json);
+}
+
+void handleSetRelay(AsyncWebServerRequest *request, bool on) {
+  const String &value = request->arg("value");
+  if (value == "all") {
+    for (int i = 0; i < relayCount; i++) setRelay(i, on);
+  } else {
+    int index = parseRelayIndex(value.c_str(), relayCount);
+    if (index < 0) return reply(request, 400, "400: Invalid relay");
+    setRelay(index, on);
+  }
+  reply(request, 200, "true");
+}
+
+void handleGetTime(AsyncWebServerRequest *request) {
+  const String &type = request->arg("type");
+  if (type == "unix") {
+    request->send(200, "application/json", String(clockNow.getEpoch()));
+  } else if (type == "date") {
+    char text[32];
+    snprintf(text, sizeof(text), "%d/%d/%d-%d:%d", clockNow.year(), clockNow.month(),
+             clockNow.date(), clockNow.hour(), clockNow.minute());
+    request->send(200, "application/json", text);
+  } else {
+    reply(request, 400, "400: Invalid type");
+  }
+}
+
+void handleSetTime(AsyncWebServerRequest *request) {
+  uint32_t year, month, day, hour, minute, second = 0;
+  bool ok = parseUint(request->arg("year").c_str(), 2099, year) &&
+            parseUint(request->arg("month").c_str(), 12, month) &&
+            parseUint(request->arg("day").c_str(), 31, day) &&
+            parseUint(request->arg("hour").c_str(), 23, hour) &&
+            parseUint(request->arg("minute").c_str(), 59, minute);
+  if (ok && request->arg("second").length())
+    ok = parseUint(request->arg("second").c_str(), 59, second);
+  if (ok && year < 100) year += 2000;
+  if (!ok || !isValidDateTime(year, month, day, hour, minute, second))
+    return reply(request, 400, "400: Invalid date or time");
+  setClockTo = DateTime(year, month, day, hour, minute, second, 1);
+  setClockPending = true;
+  reply(request, 200, "true");
+}
+
+void handleCommand(AsyncWebServerRequest *request) {
+  if (!authorize(request)) return;
+  const String &action = request->arg("action");
+  if (action == "set_on") handleSetRelay(request, true);
+  else if (action == "set_off") handleSetRelay(request, false);
+  else if (action == "get_status") sendStatus(request);
+  else if (action == "get_device_time") handleGetTime(request);
+  else if (action == "set_datetime") handleSetTime(request);
+  else reply(request, 400, "400: Invalid Request");
+}
+
+String scheduleToJson(unsigned long id, const ScenarioEvent &event) {
+  char relaysText[MAX_RELAYS + 1];
+  int n = 0;
+  for (; n < MAX_RELAYS && event.rl[n]; n++)
+    relaysText[n] = event.rl[n] == '0' || event.rl[n] == '1' ? event.rl[n] : 'x';
+  relaysText[n] = '\0';
+  char json[160];
+  snprintf(json, sizeof(json), "{\"id\":%lu,\"rt\":%lu,\"tp\":%d,\"rp\":%d,\"rl\":\"%s\"}", id,
+           (unsigned long)event.rt, event.tp, event.rp, relaysText);
+  return json;
+}
+
+// Streams the list: a full table would not fit in memory.
+void sendAllSchedules(AsyncWebServerRequest *request) {
+  struct Progress {
+    unsigned long next = 1;
+    String text = "[";
+    size_t sent = 0;
+    bool finished = false;
+  };
+  auto progress = std::make_shared<Progress>();
+  request->sendChunked("application/json", [progress](uint8_t *buffer, size_t size, size_t) -> size_t {
+    Progress &p = *progress;
+    size_t filled = 0;
+    while (filled < size) {
+      if (p.sent == p.text.length()) {
+        if (p.finished) break;
+        if (storageBusy) return filled ? filled : RESPONSE_TRY_AGAIN;
+        ScenarioEvent event;
+        if (p.next <= db.count() && db.readRec(p.next, EDB_REC event) == EDB_OK) {
+          p.text = p.next > 1 ? "," : "";
+          p.text += scheduleToJson(p.next, event);
+          p.next++;
+        } else {
+          p.text = "]";
+          p.finished = true;
+        }
+        p.sent = 0;
+      }
+      size_t count = std::min(size - filled, (size_t)p.text.length() - p.sent);
+      memcpy(buffer + filled, p.text.c_str() + p.sent, count);
+      filled += count;
+      p.sent += count;
+    }
+    return filled;
+  });
+}
+
+void handleDb(AsyncWebServerRequest *request) {
+  if (!authorize(request)) return;
+  if (!dbReady || changeCount >= MAX_CHANGES) return reply(request, 503, "503: Busy, try again");
+
+  const String &action = request->arg("action");
+  if (action == "selectAll") return sendAllSchedules(request);
+  if (action == "countRecords") return reply(request, 200, String(db.count()));
+  if (action == "recordLimit") return reply(request, 200, String(db.limit()));
+
+  ScheduleChange change = {};
+  bool needsId = false, needsEvent = false;
+  if (action == "appendScenario") {
+    change.action = SCHEDULE_ADD;
+    needsEvent = true;
+  } else if (action == "updateOneRecord") {
+    change.action = SCHEDULE_UPDATE;
+    needsId = needsEvent = true;
+  } else if (action == "deleteOneRecord") {
+    change.action = SCHEDULE_DELETE;
+    needsId = true;
+  } else if (action == "deleteAll") {
+    change.action = SCHEDULE_CLEAR;
+  } else if (action == "selectRec") {
+    needsId = true;
+  } else {
+    return reply(request, 400, "400: Invalid Request");
+  }
+
+  if (needsId) {
+    uint32_t id;
+    if (!parseUint(request->arg("id").c_str(), db.count(), id) || id < 1)
+      return reply(request, 404, "404: No such schedule");
+    change.id = id;
+  }
+  if (action == "selectRec") {
+    if (storageBusy) return reply(request, 503, "503: Busy, try again");
+    if (db.readRec(change.id, EDB_REC change.event) != EDB_OK)
+      return reply(request, 404, "404: No such schedule");
+    return request->send(200, "application/json", scheduleToJson(change.id, change.event));
+  }
+  if (needsEvent &&
+      !parseScenario(request->arg("rt").c_str(), request->arg("tp").c_str(),
+                     request->arg("rp").c_str(), request->arg("rl").c_str(), change.event))
+    return reply(request, 400, "400: Invalid schedule");
+  if (change.action == SCHEDULE_ADD && db.count() + changeCount >= db.limit())
+    return reply(request, 409, "409: Too many schedules");
+
+  changes[changeCount] = change;
+  changeCount = changeCount + 1;
+  reply(request, 200, "true");
+}
+
+// Copies a form field. Returns false if it does not fit the length limits.
+bool readField(AsyncWebServerRequest *request, const char *name, char *out, size_t min, size_t max) {
+  const String &value = request->arg(name);
+  if (value.length() < min || value.length() > max) return false;
+  strlcpy(out, value.c_str(), max + 1);
+  return true;
+}
+
+void handleConfigSave(AsyncWebServerRequest *request) {
+  if (configured && !(config.acp[0] && hasAccessPassword(request)))
+    return reply(request, 403, "403: Already configured");
+  if (isFromForeignWebPage(request)) return reply(request, 403, "403: Forbidden");
+  if (saveConfigPending) return reply(request, 503, "503: Already saving");
+
+  Config c = {};
+  uint32_t modules = 1;
+  const String &cmp = request->arg("cmp");
+  const char *invalid = nullptr;
+  if (!readField(request, "anm", c.anm, 1, 32)) invalid = "anm";
+  else if (!readField(request, "anp", c.anp, 8, 63)) invalid = "anp";
+  else if (!readField(request, "wnm", c.wnm, 0, 32)) invalid = "wnm";
+  else if (!readField(request, "wnp", c.wnp, 0, 64)) invalid = "wnp";
+  else if (!readField(request, "mbl", c.mbl, 0, 20)) invalid = "mbl";
+  else if (cmp.length() && (!parseUint(cmp.c_str(), MAX_MODULES, modules) || modules < 1)) invalid = "cmp";
+  else if (!readField(request, "acp", c.acp, request->arg("open") == "1" ? 0 : 8, 63)) invalid = "acp";
+  if (invalid) return reply(request, 400, String("invalid:") + invalid);
+
+  if (request->arg("open") == "1") c.acp[0] = '\0';
+  c.cmp = (int)modules;
+  configToSave = c;
+  saveConfigAt = millis();
+  saveConfigPending = true;
+  reply(request, 200, "true");
+}
+
+void startServer() {
+  server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(200, "application/json", configured ? "1" : "0");
+  });
+  server.on("/configsave", HTTP_POST, handleConfigSave);
+  server.on("/command", HTTP_ANY, handleCommand);
+  server.on("/db", HTTP_ANY, handleDb);
+  server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (authorize(request)) reply(request, 200, String(ESP.getFreeHeap()));
+  });
+  server.serveStatic("/", storage, "/dist/")
+      .setDefaultFile("index.html")
+      .setFilter([](AsyncWebServerRequest *) { return !storageBusy; });
+  server.onNotFound([](AsyncWebServerRequest *request) {
+    if (storageBusy) reply(request, 503, "503: Busy, try again");
+    else reply(request, 404, "404: Not found");
+  });
+  server.begin();
+}
+
+// ---- Main -------------------------------------------------------------------
+
+void startWifi() {
+  bool joinHomeWifi = configured && config.wnm[0];
+  WiFi.persistent(false);
+  WiFi.mode(joinHomeWifi ? WIFI_AP_STA : WIFI_AP);
+  WiFi.softAPConfig(AP_IP, AP_IP, AP_SUBNET);
+  bool started;
+  if (configured) {
+    started = WiFi.softAP(config.anm, config.anp);
+  } else {
+    started = WiFi.softAP("GoldAtlas_" + String(ESP.getChipId()));  // open, for setup
+  }
+  LOG("Access point %s at %s\n", started ? "started" : "FAILED", WiFi.softAPIP().toString().c_str());
+  if (joinHomeWifi) {
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(config.wnm, config.wnp);  // connects in the background
+  }
+}
+
+void blinkAtStartup() {
+  static uint8_t toggles = 0;
+  static uint32_t last = 0;
+  if (toggles >= 10 || millis() - last < 400) return;
+  last = millis();
+  toggles++;
+  digitalWrite(LED_Pin, toggles < 10 && toggles % 2 == 0 ? LOW : HIGH);
+}
+
+void setup() {
   digitalWrite(RCLK_Pin, LOW);
-  delay(100);
-  for (int i = RL_NUM - 1; i >=  0; i--) {
-    digitalWrite(SRCLK_Pin, LOW);
+  pinMode(SER_Pin, OUTPUT);
+  pinMode(RCLK_Pin, OUTPUT);
+  pinMode(SRCLK_Pin, OUTPUT);
+  writeRelays();  // everything off, before anything slow
 
-    int val = config.registers[i];
+  Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);  // RX is the button pin
+  pinMode(LED_Pin, OUTPUT);
+  digitalWrite(LED_Pin, LOW);
+  pinMode(SW_Pin, INPUT_PULLUP);
 
-    digitalWrite(SER_Pin, val);
-    digitalWrite(SRCLK_Pin, HIGH);
-
+  if (storage.begin()) {
+    configured = readConfigFile(CONFIG_FILE) || readConfigFile(CONFIG_TEMP_FILE);
+    openDatabase();
+  } else {
+    LOG("Could not mount the file system\n");
   }
-  digitalWrite(RCLK_Pin, HIGH);
+  if (configured) relayCount = config.cmp * RELAYS_PER_MODULE;
+  LOG("\n%s, %d relays, %lu schedules\n", configured ? "Configured" : "Not configured", relayCount,
+      dbReady ? db.count() : 0UL);
 
+  rtc.begin();
+  readClock();
+  startWifi();
+  startServer();
 }
 
-//set an individual pin HIGH or LOW
-void setRegisterPin(int index, int value) {
-  config.registers[index] = value;
-}
-
-//set an individual pin HIGH or LOW
-void setOutputsOn(String input, int value) {
-  setRegisterPin(input.toInt() - 1, value);
-  writeRegisters();
-}
-
-// RTC Functions 
-void setDateTime(int year,int month,int day,int hour,int minute,int second){
-      DateTime dt(year, month, day, hour, minute, second, 0);
-      rtc.setDateTime(dt);
-      timeconfig = true;
-
-}
-
-void get_current_time(){
-      now = rtc.now();
-      currentunix = now.getEpoch();
-      currenttime = (String(now.hour())+String(now.minute())).toInt();
-}
-
-// DB utility functions
-void recordLimit()
-{
-    Serial.print("Record Limit: ");
-    Serial.println(db.limit());
-}
-
-void deleteOneRecord(int recno)
-{
-    Serial.print("Deleting recno: ");
-    Serial.println(recno);
-    db.deleteRec(recno);
-    if(db.count() > 0){
-      scenarioloop.setIterations(db.count());
-    }
-    else if(db.count() == 0){
-      runscenario.disable();
-    }
-}
-
-void deleteAll()
-{
-    Serial.print("Truncating table... ");
-    db.clear();
-    Serial.println("DONE");
-    runscenario.disable();
-}
-
-void countRecords()
-{
-    Serial.print("Record Count: ");
-    Serial.println(db.count());
-}
-
-void selectAll()
-{
-    for (int recno = 1; recno <= db.count(); recno++)
-    {
-        EDB_Status result = db.readRec(recno, EDB_REC scenarioEvent);
-        if (result == EDB_OK)
-        {
-            Serial.print(F("Recno: "));
-            Serial.print(recno);
-            Serial.print(F(" Run time: "));
-            Serial.println(scenarioEvent.rt);
-            Serial.print(F(" scenario type: "));
-            Serial.println(scenarioEvent.tp);
-            Serial.print(F(" scenario relays status: "));
-            Serial.println(scenarioEvent.rl);
-            Serial.print(F(" scenario repeat: "));
-            Serial.println(scenarioEvent.rp);
-        }
-        else printError(result);
-    }
-}
-
-void selectRec(int recno)
-{
-    
-        EDB_Status result = db.readRec(recno, EDB_REC scenarioEvent);
-        if (result == EDB_OK)
-        {
-            Serial.print("Recno: ");
-            Serial.print(recno);
-            Serial.print(" ID: ");
-            Serial.print(" Run time: ");
-            Serial.println(scenarioEvent.rt);
-        }
-        else printError(result);
-    
-}
-
-void updateOneRecord(int recno)
-{
-    Serial.print("Updating record at recno: ");
-    Serial.print(recno);
-    Serial.print("... ");
-    scenarioEvent.rt = 4321;
-    EDB_Status result = db.updateRec(recno, EDB_REC scenarioEvent);
-    if (result != EDB_OK) printError(result);
-    Serial.println("DONE");
-}
-
-void insertOneRecord(int recno)
-{
-    Serial.print("Inserting record at recno: ");
-    Serial.print(recno);
-    Serial.print("... ");
-    scenarioEvent.rt = random(1, 125);
-    EDB_Status result = db.insertRec(recno, EDB_REC scenarioEvent);
-    if (result != EDB_OK) printError(result);
-    Serial.println("DONE");
-}
-
-void appendScenario()
-{
-    Serial.print("Appending Scenario... ");
-    EDB_Status result = db.appendRec(EDB_REC scenarioEvent);
-    if (result != EDB_OK) printError(result);
-    Serial.println("DONE");
-    if(db.count() > 0){
-      scenarioloop.setIterations(db.count());
-    }
-    runscenario.enable();
-    
-}
-
-void printError(EDB_Status err)
-{
-    Serial.print("ERROR: ");
-    switch (err)
-    {
-        case EDB_OUT_OF_RANGE:
-            Serial.println("Recno out of range");
-            break;
-        case EDB_TABLE_FULL:
-            Serial.println("Table full");
-            break;
-        case EDB_OK:
-        default:
-            Serial.println("OK");
-            break;
-    }
-}
-
-void loop()
-{   
-  runner.execute();
+void loop() {
+  checkButton();
+  updateClock();
+  applyScheduleChanges();
+  runSchedules();
+  updateRelays();
+  saveConfigIfRequested();
+  blinkAtStartup();
+  delay(2);
 }

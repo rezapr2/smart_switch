@@ -1,0 +1,63 @@
+// Minimal Arduino/ESP8266 stand-ins for running the firmware on a computer.
+#pragma once
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <functional>
+#include <string>
+
+typedef uint8_t byte;
+enum { LOW = 0, HIGH = 1, OUTPUT, INPUT_PULLUP };
+enum { SERIAL_8N1, SERIAL_TX_ONLY };
+#define PROGMEM
+#define pgm_read_byte(p) (*(const uint8_t *)(p))
+
+class String {
+ public:
+  String(const char *s = "") : s_(s ? s : "") {}
+  String(const std::string &s) : s_(s) {}
+  explicit String(int v) : s_(std::to_string(v)) {}
+  explicit String(unsigned v) : s_(std::to_string(v)) {}
+  explicit String(unsigned long v) : s_(std::to_string(v)) {}
+  const char *c_str() const { return s_.c_str(); }
+  size_t length() const { return s_.length(); }
+  bool operator==(const char *o) const { return s_ == o; }
+  String &operator+=(const String &o) { s_ += o.s_; return *this; }
+  String &operator+=(char c) { s_ += c; return *this; }
+  String &operator+=(int v) { s_ += std::to_string(v); return *this; }
+  bool concat(const char *o) { s_ += o; return true; }
+  friend String operator+(const String &a, const String &b) { return String(a.s_ + b.s_); }
+ private:
+  std::string s_;
+};
+
+uint32_t millis();
+void delay(unsigned ms);
+void delayMicroseconds(unsigned);
+void pinMode(int pin, int mode);
+void digitalWrite(int pin, int value);
+int digitalRead(int pin);
+
+struct SerialStub {
+  void begin(int, int, int) {}
+  template <class... A> void printf(const char *f, A... a) { fprintf(stderr, f, a...); }
+};
+extern SerialStub Serial;
+
+struct EspStub {
+  [[noreturn]] void restart();
+  uint32_t getFreeHeap() { return 40000; }
+  uint32_t getChipId() { return 123456; }
+};
+extern EspStub ESP;
+
+class IPAddress {
+ public:
+  IPAddress(int a = 0, int b = 0, int c = 0, int d = 0)
+      : s_(std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c) + "." + std::to_string(d)) {}
+  String toString() const { return s_; }
+ private:
+  std::string s_;
+};
