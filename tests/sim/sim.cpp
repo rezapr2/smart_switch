@@ -16,6 +16,7 @@ SerialStub Serial;
 EspStub ESP;
 WiFiStub WiFi;
 WireStub Wire;
+UpdaterClass Update;
 fs::FS SPIFFS;
 
 static char **args;
@@ -32,6 +33,7 @@ static uint64_t realMs() {
 }
 uint32_t millis() { return (uint32_t)realMs() + skipped; }
 void delayMicroseconds(unsigned) {}
+void optimistic_yield(uint32_t) { simYield(); }
 void pinMode(int, int) {}
 int digitalRead(int pin) { return pin == SW_Pin ? (buttonDown ? LOW : HIGH) : pins[pin]; }
 void digitalWrite(int pin, int value) {
@@ -85,37 +87,23 @@ static void control(AsyncWebServerRequest &r) {
          (getenv("SIM_RESTARTS") ?: "0") + "}"));
 }
 
-static void dispatch(AsyncWebServerRequest &r) {
-  if (r.path == "/__sim") return control(r);
+static AsyncWebServer::Route *findRoute(const AsyncWebServerRequest &r) {
   for (auto &route : server.routes)
-    if (route.path == r.path && (route.methods & r.method)) return route.handler(&r);
-  if (server.files.filter(&r) && r.path.find("..") == std::string::npos) {
-    std::string name = r.path == "/" ? "/index.html" : r.path, extension = name.substr(name.find_last_of("./"));
-    const char *type = extension == ".html" ? "text/html" : extension == ".js" ? "text/javascript"
-                     : extension == ".css" ? "text/css" : "font/woff2";
-    for (const char *suffix : {"", ".gz"}) {
-      std::ifstream f(std::string(getenv("SIM_WWW")) + name + suffix, std::ios::binary);
-      std::stringstream body;
-      if (!f || !(body << f.rdbuf())) continue;
-      r.send(200, type, "");
-      r.body = body.str();
-      if (*suffix) r.encoding = "Content-Encoding: gzip\r\n";
-      return;
-    }
-  }
-  server.notFound(&r);
+    if (route.path == r.path && (route.methods & r.verb)) return &route;
+  return nullptr;
 }
 
 static std::vector<std::pair<int, AsyncWebServerRequest>> streaming;
 
 static void finish(int fd, const AsyncWebServerRequest &r) {
   std::string out = "HTTP/1.1 " + std::to_string(r.code) + " x\r\nContent-Type: " + r.type +
-                    "\r\n" + r.encoding + "Connection: close\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n\r\n" + r.body;
+                    "\r\n" + r.responseHeaders + "Connection: close\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n\r\n" + r.body;
   for (size_t at = 0; at < out.size();) {
     ssize_t n = write(fd, out.data() + at, out.size() - at);
     if (n <= 0) break;
     at += n;
   }
+  if (r.disconnected) r.disconnected();
   close(fd);
 }
 
@@ -123,15 +111,12 @@ static void serveClient(int fd) {
   timeval limit = {2, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
   std::string in;
-  size_t end, length = 0;
+  size_t end;
   char buf[4096];
-  while ((end = in.find("\r\n\r\n")) == std::string::npos || in.size() < end + 4 + length) {
+  while ((end = in.find("\r\n\r\n")) == std::string::npos) {
     ssize_t n = read(fd, buf, sizeof(buf));
     if (n <= 0) { close(fd); return; }
     in.append(buf, n);
-    end = in.find("\r\n\r\n");
-    size_t h = strcasestr(in.c_str(), "\r\ncontent-length:") - in.c_str();
-    if (end != std::string::npos && h < end) length = atoi(in.c_str() + h + 17);
   }
   AsyncWebServerRequest r;
   std::istringstream head(in.substr(0, end));
@@ -146,12 +131,35 @@ static void serveClient(int fd) {
     while (!value.empty() && value.back() == '\r') value.pop_back();
     r.headers[name] = String(value);
   }
-  r.method = method == "POST" ? HTTP_POST : HTTP_GET;
+  r.verb = method == "POST" ? HTTP_POST : HTTP_GET;
   r.path = url.substr(0, url.find('?'));
+  r.address = String(r.path);
   if (url.find('?') != std::string::npos) parseArgs(url.substr(url.find('?') + 1), r);
-  if (length) parseArgs(in.substr(end + 4), r);
 
-  dispatch(r);
+  AsyncWebServer::Route *route = findRoute(r);
+  bool raw = route && route->body && !strstr(r.header("Content-Type").c_str(), "urlencoded");
+  size_t length = atoi(r.header("Content-Length").c_str()), received = 0;
+  std::string part = in.substr(end + 4), form;
+  while (received < length) {
+    if (part.empty()) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n <= 0) {
+        if (r.disconnected) r.disconnected();
+        close(fd);
+        return;
+      }
+      part.assign(buf, n);
+    }
+    if (raw) route->body(&r, (uint8_t *)&part[0], part.size(), received, length);
+    else form += part;
+    received += part.size();
+    part.clear();
+  }
+  parseArgs(form, r);
+
+  if (r.path == "/__sim") control(r);
+  else if (route) route->handler(&r);
+  else server.notFound(&r);
   if (r.sends != 1) {
     fprintf(stderr, "FATAL: %d replies to %s\n", r.sends, url.c_str());
     abort();

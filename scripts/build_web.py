@@ -1,4 +1,4 @@
-"""PlatformIO script: builds the setup page before the file system image."""
+"""PlatformIO script: builds the setup page (web/) into the firmware."""
 import glob
 import os
 import re
@@ -9,7 +9,16 @@ import sys
 Import("env")  # noqa: F821 (provided by PlatformIO)
 
 WEB = os.path.join(env.subst("$PROJECT_DIR"), "web")  # noqa: F821
-DATA = env.subst("$PROJECT_DATA_DIR")  # noqa: F821
+DIST = os.path.join(WEB, "dist")
+HEADER = os.path.join(DIST, "web_page.h")
+
+
+def is_up_to_date():
+    if not os.path.exists(HEADER):
+        return False
+    sources = glob.glob(os.path.join(WEB, "src", "**"), recursive=True)
+    sources += [os.path.join(WEB, name) for name in ("index.html", "vite.config.js", "package-lock.json")]
+    return max(map(os.path.getmtime, sources)) < os.path.getmtime(HEADER)
 
 
 def find_npm():
@@ -26,15 +35,18 @@ def build():
     npm = find_npm()
     if not npm:
         sys.exit("Building the setup page needs Node.js: https://nodejs.org")
-    path = os.path.dirname(npm) + os.pathsep + os.environ["PATH"]
-    run_env = dict(os.environ, PATH=path)
+    run_env = dict(os.environ, PATH=os.path.dirname(npm) + os.pathsep + os.environ["PATH"])
+    commands = [[npm, "run", "build"]]
     if not os.path.isdir(os.path.join(WEB, "node_modules")):
-        subprocess.run([npm, "ci"], cwd=WEB, env=run_env, check=True)
-    subprocess.run([npm, "run", "build"], cwd=WEB, env=run_env, check=True)
-    for folder, _, files in os.walk(DATA):
-        if ".DS_Store" in files:
-            os.remove(os.path.join(folder, ".DS_Store"))
+        commands.insert(0, [npm, "ci"])
+    for command in commands:
+        if subprocess.run(command, cwd=WEB, env=run_env).returncode:
+            sys.exit("Could not build the setup page")
 
 
 if {"buildfs", "uploadfs", "uploadfsota"} & set(COMMAND_LINE_TARGETS):  # noqa: F821
+    sys.exit("The setup page is part of the firmware: use `upload`. "
+             "Uploading a file system would erase the device's settings and schedules.")
+if not env.IsCleanTarget() and not is_up_to_date():  # noqa: F821
     build()
+env.Append(CPPPATH=[DIST])  # noqa: F821

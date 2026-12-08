@@ -15,7 +15,8 @@ import unittest
 from urllib.parse import urlencode
 
 SIM = sys.argv.pop(1)
-WWW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "dist")
+OTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "ota.py")
+SIGNING_KEY = os.environ["SMART_SWITCH_SIGNING_KEY"]  # made for the tests by run.sh
 KEY = "secret-key-1"
 SETUP = {"anm": "Home", "anp": "password1", "cmp": "1", "acp": KEY}
 
@@ -44,7 +45,7 @@ class DeviceTest(unittest.TestCase):
     # -- helpers
 
     def boot(self):
-        env = dict(os.environ, SIM_DIR=self.dir, SIM_PORT=str(self.port), SIM_WWW=WWW)
+        env = dict(os.environ, SIM_DIR=self.dir, SIM_PORT=str(self.port))
         self.process = subprocess.Popen([SIM], env=env, stderr=self.log)
         self.wait(lambda: True)
 
@@ -456,6 +457,7 @@ class DeviceTest(unittest.TestCase):
 
     def test_setup_page_is_served(self):
         self.boot()
+        self.assertEqual(self.request("/nothing")[0], 404)
         for path, expected in (("/", b'id="root"'), ("/app.js", b"configsave"), ("/index.css", b"@font-face")):
             connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
             connection.request("GET", path)
@@ -518,6 +520,168 @@ class DeviceTest(unittest.TestCase):
         os.rename(os.path.join(self.dir, "_system_config.txt"), os.path.join(self.dir, "_system_config.new"))
         self.boot()
         self.assertEqual(self.sim()["ap"], "Home")
+
+    # -- updates
+
+    @staticmethod
+    def openssl(*args, data=None):
+        return subprocess.run(["openssl", *args], input=data, capture_output=True, check=True).stdout
+
+    def firmware(self, build=0x1234ABCD):
+        """Something that looks enough like a firmware file."""
+        data = bytearray(b"\xe9" + os.urandom(299999))
+        struct.pack_into("<I", data, 4116, build)
+        key = self.openssl("rsa", "-in", SIGNING_KEY, "-pubout").strip()
+        data[10000:10000 + len(key)] = key
+        return bytes(data)
+
+    def sign(self, firmware, board="standard", key=None):
+        prefix = b"smart-switch " + board.encode() + b"\n"
+        signature = self.openssl("dgst", "-sha256", "-sign", key or SIGNING_KEY, data=prefix + firmware)
+        return firmware + signature + struct.pack("<I", len(signature))
+
+    def send_update(self, data, key=KEY, length=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        connection.putrequest("POST", "/update")
+        connection.putheader("Content-Type", "application/octet-stream")
+        connection.putheader("Content-Length", str(len(data) if length is None else length))
+        connection.putheader("X-Access-Key", key)
+        connection.endheaders()
+        connection.send(data)
+        if length is not None and length > len(data):
+            connection.close()
+            return None
+        response = connection.getresponse()
+        result = response.status, response.read().decode()
+        connection.close()
+        return result
+
+    def update_status(self):
+        return json.loads(self.call("/update")[1])
+
+    def ota(self, firmware, board="standard", key=KEY):
+        path = os.path.join(self.dir, "firmware.bin")
+        self.write_file("firmware.bin", firmware)
+        result = subprocess.run([sys.executable, OTA, "upload", "127.0.0.1:%d" % self.port, board, path],
+                                env=dict(os.environ, SMART_SWITCH_KEY=key), capture_output=True, text=True, timeout=120)
+        return result.returncode, result.stdout + result.stderr
+
+    def assert_update_refused(self, data, error):
+        self.assertEqual(self.send_update(data), (202, "true"))
+        self.assertTrue(self.update_status()["updating"])
+        self.wait(lambda: not self.update_status()["updating"])
+        status = self.update_status()
+        self.assertEqual((status["build"], status["error"]), ("00000001", error))
+        self.assertEqual(self.restarts(), 0)
+
+    def test_update_keeps_settings_and_schedules(self):
+        self.boot_configured(cmp=2)
+        self.add(700, "101")
+        self.assertEqual(self.update_status(), {"board": "standard", "build": "00000001", "updating": False, "error": ""})
+        code, output = self.ota(self.firmware())
+        self.assertEqual(code, 0, output)
+        self.assertIn("running the new firmware", output)
+        self.assertEqual((self.restarts(), self.update_status()["build"]), (1, "1234abcd"))
+        self.assertEqual(self.status()["count"], 16)
+        self.assertEqual([s["rl"] for s in self.schedules()], ["101"])
+
+    def test_update_to_the_same_firmware_does_nothing(self):
+        self.boot_configured()
+        code, output = self.ota(self.firmware(build=1))
+        self.assertEqual((code, self.restarts()), (0, 0), output)
+        self.assertIn("already runs", output)
+
+    def test_updates_must_be_signed_for_this_device(self):
+        self.boot_configured()
+        good = self.firmware()
+        other_key = os.path.join(self.dir, "other.pem")
+        self.write_file("other.pem", self.openssl("genrsa", "2048"))
+        signed = self.sign(good)
+        altered = bytearray(signed)
+        altered[150000] ^= 1
+        for data in (good,                                         # not signed
+                     bytes(altered),                               # changed after signing
+                     self.sign(good, key=other_key),               # signed by someone else
+                     self.sign(good, board="black"),               # for another board
+                     good + b"\0" * 256 + struct.pack("<I", 256),  # empty signature
+                     good + struct.pack("<I", 0),
+                     good + struct.pack("<I", 0xFFFFFFFF),
+                     signed[:-260] + b"\0" * 4 + signed[-260:],     # extended
+                     b"x"):
+            self.assert_update_refused(data, "Signature verification failed")
+        self.assert_update_refused(self.sign(b"\0" + good[1:]), "Magic byte is wrong, not 0xE9")
+        # and it still takes a good one
+        self.assertEqual(self.send_update(signed), (202, "true"))
+        self.wait(lambda: self.restarts() == 1)
+
+    def test_update_needs_the_access_password(self):
+        self.boot_configured()
+        signed = self.sign(self.firmware())
+        for key in ("", "wrong-key-99"):
+            self.assertEqual(self.send_update(signed, key)[0], 401)
+            self.assertEqual(self.request("/update", headers={"X-Access-Key": key})[0], 401)
+        self.assertFalse(self.update_status()["updating"])
+        time.sleep(1)
+        self.assertEqual(self.restarts(), 0)
+
+    def assert_updates_are_off(self):
+        for key in ("", KEY):
+            self.assertEqual(self.send_update(self.sign(self.firmware()), key)[0], 403)
+            self.assertEqual(self.request("/update", headers={"X-Access-Key": key})[0], 403)
+        time.sleep(1)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_open_device_cannot_be_updated(self):
+        self.boot_configured(acp="")
+        self.assert_updates_are_off()
+
+    def test_device_not_set_up_cannot_be_updated(self):
+        self.boot()
+        self.assert_updates_are_off()
+
+    def test_interrupted_update_can_be_repeated(self):
+        self.boot_configured()
+        signed = self.sign(self.firmware())
+        self.send_update(signed[:100000], length=len(signed))
+        self.wait(lambda: self.update_status()["error"] == "Upload interrupted")
+        self.assertFalse(self.update_status()["updating"])
+        self.assertEqual(self.command("set_on", value="1"), (200, "true"))
+        self.assertEqual(self.send_update(signed), (202, "true"))
+        self.wait(lambda: self.restarts() == 1)
+        self.assertEqual(self.update_status()["build"], "1234abcd")
+
+    def test_bad_uploads_are_refused(self):
+        self.boot_configured()
+        self.assertEqual(self.send_update(b""), (400, "400: No firmware received"))
+        self.assertEqual(self.send_update(b"\xe9" * 1600000), (400, "400: Not Enough Space"))
+        self.assertEqual(self.request("/update", {"a": "b"}, "POST", {"X-Access-Key": KEY})[0], 400)
+        self.assertFalse(self.update_status()["updating"])
+        self.assertEqual(self.ota(self.firmware())[0], 0)
+
+    def test_only_one_update_at_a_time(self):
+        self.boot_configured()
+        signed = self.sign(self.firmware())
+        self.assertEqual(self.send_update(signed), (202, "true"))
+        self.assertEqual(self.send_update(signed), (503, "503: Already updating"))
+        self.wait(lambda: self.restarts() == 1)
+
+    def test_upload_script_explains_problems_without_sending(self):
+        self.boot_configured()
+        good = self.firmware()
+        for args, expected in (({"firmware": good, "board": "black"}, "the device is a standard one"),
+                               ({"firmware": good, "key": "wrong-key-99"}, "Wrong access password"),
+                               ({"firmware": b"x" * 5000}, "not a firmware file"),
+                               ({"firmware": b"\xe9" * 5000}, "another signing key")):
+            code, output = self.ota(**args)
+            self.assertEqual(code, 1, output)
+            self.assertIn(expected, output)
+            self.assertNotIn("Sending", output)
+            self.assertNotIn("Traceback", output)
+        self.power_off()
+        code, output = self.ota(good)
+        self.assertEqual(code, 1)
+        self.assertIn("Cannot reach a device", output)
+        self.boot()
 
     # -- button
 

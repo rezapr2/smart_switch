@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds and runs all tests: needs PlatformIO, Node.js, Python 3 and a C++ compiler.
+# Builds and runs all tests: needs PlatformIO, Node.js, Python 3, OpenSSL and
+# a C++ compiler.
 #   tests/run.sh               run the tests
 #   tests/run.sh serve [port]  run a simulated device, on port 8080 by default
 set -euo pipefail
@@ -15,14 +16,19 @@ trap 'rm -rf "$OUT"' EXIT
 [ -d web/node_modules ] || npm --prefix web ci
 npm --prefix web run -s build -- --logLevel warn
 
-"$CXX" "${FLAGS[@]}" -Wno-format-security -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -Itests/sim/include -Iinclude \
+# The simulated device accepts updates signed with this key instead of the real one.
+export SMART_SWITCH_SIGNING_KEY="$OUT/key/ota_private.pem"
+mkdir "$OUT/include"
+SMART_SWITCH_KEY_HEADER="$OUT/include/ota_key.h" python3 scripts/ota.py keygen > /dev/null
+
+"$CXX" "${FLAGS[@]}" -Wno-format-security -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -I"$OUT/include" -Itests/sim/include -Iinclude -Iweb/dist \
   -I"$LIBS/EDB" -I"$LIBS/Sodaq_DS3231/src" -I"$LIBS/ArduinoJson/src" \
   tests/sim/sim.cpp "$LIBS/EDB/EDB.cpp" "$LIBS/Sodaq_DS3231/src/Sodaq_DS3231.cpp" -o "$OUT/sim"
 
 if [ "${1:-}" = serve ]; then
   echo "Simulated device at http://127.0.0.1:${2:-8080} (Ctrl-C to stop)"
   mkdir "$OUT/flash"
-  SIM_DIR="$OUT/flash" SIM_PORT="${2:-8080}" SIM_WWW=data/dist "$OUT/sim"
+  SIM_DIR="$OUT/flash" SIM_PORT="${2:-8080}" "$OUT/sim"
   exit
 fi
 

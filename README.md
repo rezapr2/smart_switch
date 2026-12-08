@@ -7,25 +7,51 @@ Firmware for the Gold Atlas smart home controller: an ESP8266 that switches up t
 |---|---|
 | `src/`, `include/` | Firmware, a [PlatformIO](https://platformio.org) project |
 | `web/` | Setup page served by the device: a React app, in Persian |
-| `scripts/` | Builds the setup page as part of the PlatformIO build |
+| `scripts/` | Used by PlatformIO: building the setup page, updating over Wi-Fi |
 | `tests/` | Tests that run the firmware on a computer, against simulated hardware |
 
 ## Build and flash
 
-Needs PlatformIO (the VS Code extension or the command line) and, for the setup page,
+Needs PlatformIO (the VS Code extension or the command line) and
 [Node.js](https://nodejs.org) 20.19+, 22.12+ or newer.
 
 ```sh
-pio run -t upload      # firmware
-pio run -t uploadfs    # setup page: builds web/ first
+pio run -t upload      # by cable; keeps the device's settings and schedules
 pio device monitor
 ```
 
 - **Black boards** use a different data pin: add `-e black`.
 - `platformio.ini` assumes a 4 MB NodeMCU-style board. Change `board` and
   `board_build.ldscript` for another.
-- **`uploadfs` erases the device's settings and schedules.** `upload` keeps them, and
-  converts schedules saved by older firmware.
+- The setup page is part of the firmware. Schedules saved by older firmware are converted.
+
+## Update over Wi-Fi
+
+```sh
+pio run -e ota -t upload --upload-port ADDRESS          # black boards: -e ota_black
+```
+
+`ADDRESS` is the device's IP address: `192.168.2.1` on its own Wi-Fi, or the one your
+router gave it (`ip` in `get_status`). It asks for the device's access password, unless
+`SMART_SWITCH_KEY` is set to it. The device restarts, so its relays switch off.
+
+Before the first time, on each device:
+
+1. Update it by cable, then switch it off and on. Until then it refuses updates
+   ("Invalid bootstrapping state").
+2. Make sure it was set up with an access password. Without one, updates are off.
+
+**Try new firmware on one device first.** A device checks that an update is intact and
+meant for it, but cannot undo one that does not work: that takes a cable.
+
+### Signing key
+
+Devices only accept firmware signed with the private key that matches
+`include/ota_key.h`. It is read from `~/.smart_switch/ota_private.pem`, or the file named
+by `SMART_SWITCH_SIGNING_KEY`. Keep it secret, and **back it up: without it, devices can
+only be updated by cable**.
+
+For your own copy of this project, create a key with `python3 scripts/ota.py keygen`.
 
 ## Change the setup page
 
@@ -93,6 +119,8 @@ schedule may be given the same `id`.
 |---|---|
 | `/config` | `1` if the device has been set up, otherwise `0` |
 | `/heap` | Free memory in bytes |
+| `GET /update` | JSON: board type, firmware build, and progress of an update |
+| `POST /update` | Takes signed firmware as the request body: see `scripts/ota.py` |
 | `POST /configsave` | Saves the setup page. Once set up, needs the access password |
 
 ## Tests
@@ -103,6 +131,7 @@ tests/run.sh
 
 ## Limitations
 
-- Traffic is unencrypted HTTP: do not expose the device to the internet.
-- There is no remote access.
+- Traffic, including the access password, is unencrypted HTTP: do not expose the device
+  to the internet.
+- There is no remote access, so updating needs to be on the same network.
 - Relays are off after a restart.

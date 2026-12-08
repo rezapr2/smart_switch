@@ -2,6 +2,9 @@
 *.tmp
 .pio/
 .vscode/
-# Built from web/
-data/
+# Built from web/src
+web/dist/
 node_modules/
+__pycache__/
+# The signing key lives outside the project: keep it that way
+*.pem

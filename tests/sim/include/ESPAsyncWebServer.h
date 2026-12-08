@@ -6,12 +6,20 @@
 enum { HTTP_GET = 1, HTTP_POST = 2, HTTP_ANY = 3 };
 typedef std::function<size_t(uint8_t *, size_t, size_t)> Filler;
 
+struct AsyncWebServerResponse {
+  int code;
+  std::string type, body, headers;
+  void addHeader(const char *name, const char *value) { headers += std::string(name) + ": " + value + "\r\n"; }
+};
+
 class AsyncWebServerRequest {
  public:
-  int method = 0, code = 0, sends = 0;
-  std::string path, type, body, encoding;
+  int verb = 0, code = 0, sends = 0;
+  std::string path, type, body, responseHeaders;
   std::map<std::string, String> args, headers;  // header names are lower case
+  String address;
   Filler filler;
+  std::function<void()> disconnected;
   const String &get(const std::map<std::string, String> &m, std::string k) const {
     static const String empty;
     auto i = m.find(k);
@@ -24,25 +32,34 @@ class AsyncWebServerRequest {
     return get(headers, k);
   }
   const String &host() const { return header("host"); }
+  const String &url() const { return address; }
+  int method() const { return verb; }
+  void onDisconnect(std::function<void()> f) { disconnected = f; }
   void send(int c, const char *t, const String &b) { code = c; type = t; body = b.c_str(); sends++; }
   void sendChunked(const char *t, Filler f) { code = 200; type = t; filler = f; sends++; }
+  AsyncWebServerResponse *beginResponse(int c, const char *t, const uint8_t *d, size_t n) {
+    return new AsyncWebServerResponse{c, t, std::string((const char *)d, n), ""};
+  }
+  void send(AsyncWebServerResponse *r) {
+    send(r->code, r->type.c_str(), "");
+    body = r->body;
+    responseHeaders = r->headers;
+    delete r;
+  }
 };
 typedef std::function<void(AsyncWebServerRequest *)> Handler;
 
-struct StaticStub {
-  std::function<bool(AsyncWebServerRequest *)> filter;
-  StaticStub &setDefaultFile(const char *) { return *this; }
-  StaticStub &setFilter(std::function<bool(AsyncWebServerRequest *)> f) { filter = f; return *this; }
-};
+typedef std::function<void(AsyncWebServerRequest *, uint8_t *, size_t, size_t, size_t)> BodyHandler;
+
 class AsyncWebServer {
  public:
-  struct Route { std::string path; int methods; Handler handler; };
+  struct Route { std::string path; int methods; Handler handler; BodyHandler body; };
   std::vector<Route> routes;
   Handler notFound;
-  StaticStub files;
   explicit AsyncWebServer(int) {}
-  void on(const char *p, int m, Handler h) { routes.push_back({p, m, h}); }
-  StaticStub &serveStatic(const char *, fs::FS &, const char *) { return files; }
+  void on(const char *p, int m, Handler h, std::nullptr_t = nullptr, BodyHandler b = nullptr) {
+    routes.push_back({p, m, h, b});
+  }
   void onNotFound(Handler h) { notFound = h; }
   void begin() {}
 };

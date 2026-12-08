@@ -5,6 +5,9 @@
 #include <FS.h>
 #include <Wire.h>
 
+#include <BearSSLHelpers.h>
+#include <Updater.h>
+
 #include <ArduinoJson.h>
 #include <EDB.h>
 #include <ESPAsyncTCP.h>
@@ -14,6 +17,8 @@
 #include <memory>
 
 #include "logic.h"
+#include "ota_key.h"
+#include "web_page.h"  // generated from web/
 
 #define DEBUG 1
 #define LOG(...) do { if (DEBUG) Serial.printf(__VA_ARGS__); } while (0)
@@ -23,6 +28,12 @@
 // Set by the "black" environment in platformio.ini.
 #ifndef BLACK_BOARD
 #define BLACK_BOARD 0
+#endif
+
+#if BLACK_BOARD
+#define BOARD_NAME "black"
+#else
+#define BOARD_NAME "standard"
 #endif
 
 const int SER_Pin = BLACK_BOARD ? 0 : 13;  // 74HC595 pin 14: serial data
@@ -391,6 +402,61 @@ void checkButton() {
   }
 }
 
+// ---- Firmware updates -------------------------------------------------------
+//
+// handleUpdateBody() stores an upload in spare flash as it arrives; loop() then
+// checks its signature and, if good, restarts into it.
+
+enum class UpdateState : uint8_t { IDLE, RECEIVING, CHECKING };
+
+UpdateState updateState = UpdateState::IDLE;
+AsyncWebServerRequest *updateRequest = nullptr;  // the upload in progress
+uint32_t updateReceivedAt = 0;
+String updateError;
+uint32_t buildId = 0;
+
+// The build tool stores a checksum of the firmware at this address within it.
+const uint32_t BUILD_ID_ADDRESS = 4096 + 16 + 4;
+
+// Signatures also cover the board's name, so that firmware for one kind of board
+// is refused by the others. scripts/ota.py signs the same way.
+class BoardHash : public BearSSL::HashSHA256 {
+ public:
+  void begin() override {
+    static const char prefix[] = "smart-switch " BOARD_NAME "\n";
+    HashSHA256::begin();
+    HashSHA256::add(prefix, sizeof(prefix) - 1);
+  }
+  void add(const void *data, uint32_t size) override {
+    HashSHA256::add(data, size);
+    optimistic_yield(10000);  // a whole firmware takes a while
+  }
+};
+
+void abandonUpdate(const String &error) {
+  updateError = error;
+  updateRequest = nullptr;
+  updateState = UpdateState::IDLE;
+  Update.end();  // incomplete, so this only discards it
+  LOG("Update failed: %s\n", error.c_str());
+}
+
+void checkUpdate() {
+  if (updateState != UpdateState::CHECKING || millis() - updateReceivedAt < 500) return;
+  BearSSL::PublicKey key(OTA_PUBLIC_KEY);
+  BoardHash hash;
+  BearSSL::SigningVerifier verifier(&key);
+  Update.runAsync(false);
+  Update.installSignature(&hash, &verifier);
+  bool ok = Update.end();
+  Update.installSignature(nullptr, nullptr);
+  if (ok) {
+    LOG("Update accepted, restarting\n");
+    ESP.restart();
+  }
+  abandonUpdate(Update.getErrorString());
+}
+
 // ---- Web API ----------------------------------------------------------------
 
 void reply(AsyncWebServerRequest *request, int code, const String &text) {
@@ -635,6 +701,71 @@ void handleConfigSave(AsyncWebServerRequest *request) {
   reply(request, 200, "true");
 }
 
+bool authorizeUpdate(AsyncWebServerRequest *request) {
+  if (config.acp[0]) return authorize(request);
+  reply(request, 403, "403: Updates need a device with an access password");
+  return false;
+}
+
+void handleUpdateBody(AsyncWebServerRequest *request, uint8_t *data, size_t size, size_t index, size_t total) {
+  if (index == 0 && updateState == UpdateState::IDLE && config.acp[0] && hasAccessPassword(request)) {
+    LOG("Receiving an update of %u bytes\n", (unsigned)total);
+    updateState = UpdateState::RECEIVING;
+    updateRequest = request;
+    updateError = "";
+    request->onDisconnect([request]() {
+      if (request == updateRequest) abandonUpdate("Upload interrupted");
+    });
+    Update.runAsync(true);
+    Update.clearError();
+    Update.begin(total);
+  }
+  if (request == updateRequest) Update.write(data, size);  // does nothing after an error
+}
+
+// Called at the end of an upload. Refused ones get their reply here as well.
+void handleUpdate(AsyncWebServerRequest *request) {
+  if (!authorizeUpdate(request)) return;
+  if (request != updateRequest) {
+    if (updateState != UpdateState::IDLE) return reply(request, 503, "503: Already updating");
+    return reply(request, 400, "400: No firmware received");
+  }
+  if (Update.hasError() || !Update.isRunning() || !Update.isFinished()) {
+    abandonUpdate(Update.hasError() ? Update.getErrorString() : String("Incomplete upload"));
+    return reply(request, 400, "400: " + updateError);
+  }
+  updateRequest = nullptr;
+  updateReceivedAt = millis();
+  updateState = UpdateState::CHECKING;
+  reply(request, 202, "true");
+}
+
+void handleUpdateStatus(AsyncWebServerRequest *request) {
+  if (!authorizeUpdate(request)) return;
+  char build[9];
+  snprintf(build, sizeof(build), "%08lx", (unsigned long)buildId);
+  JsonDocument doc;
+  doc["board"] = BOARD_NAME;
+  doc["build"] = build;
+  doc["updating"] = updateState != UpdateState::IDLE;
+  doc["error"] = updateError.c_str();
+  String json;
+  serializeJson(doc, json);
+  request->send(200, "application/json", json);
+}
+
+void handleOther(AsyncWebServerRequest *request) {
+  const String &url = request->url();
+  for (const WebFile &file : WEB_FILES) {
+    if (request->method() != HTTP_GET || !(url == file.path)) continue;
+    AsyncWebServerResponse *response = request->beginResponse(200, file.type, file.data, file.size);
+    if (file.gzip) response->addHeader("Content-Encoding", "gzip");
+    response->addHeader("Cache-Control", "no-cache");
+    return request->send(response);
+  }
+  reply(request, 404, "404: Not found");
+}
+
 void startServer() {
   server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "application/json", configured ? "1" : "0");
@@ -645,13 +776,9 @@ void startServer() {
   server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (authorize(request)) reply(request, 200, String(ESP.getFreeHeap()));
   });
-  server.serveStatic("/", storage, "/dist/")
-      .setDefaultFile("index.html")
-      .setFilter([](AsyncWebServerRequest *) { return !storageBusy; });
-  server.onNotFound([](AsyncWebServerRequest *request) {
-    if (storageBusy) reply(request, 503, "503: Busy, try again");
-    else reply(request, 404, "404: Not found");
-  });
+  server.on("/update", HTTP_GET, handleUpdateStatus);
+  server.on("/update", HTTP_POST, handleUpdate, nullptr, handleUpdateBody);
+  server.onNotFound(handleOther);
   server.begin();
 }
 
@@ -706,6 +833,7 @@ void setup() {
   LOG("\n%s, %d relays, %lu schedules\n", configured ? "Configured" : "Not configured", relayCount,
       dbReady ? db.count() : 0UL);
 
+  ESP.flashRead(BUILD_ID_ADDRESS, &buildId, sizeof(buildId));
   rtc.begin();
   readClock();
   startWifi();
@@ -719,6 +847,7 @@ void loop() {
   runSchedules();
   updateRelays();
   saveConfigIfRequested();
+  checkUpdate();
   blinkAtStartup();
   delay(2);
 }

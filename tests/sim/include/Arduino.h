@@ -36,6 +36,7 @@ class String {
 uint32_t millis();
 void delay(unsigned ms);
 void delayMicroseconds(unsigned);
+void optimistic_yield(uint32_t);
 void pinMode(int pin, int mode);
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
@@ -50,6 +51,10 @@ struct EspStub {
   [[noreturn]] void restart();
   uint32_t getFreeHeap() { return 40000; }
   uint32_t getChipId() { return 123456; }
+  bool flashRead(uint32_t, uint32_t *out, size_t) {  // only used for the build id
+    *out = (uint32_t)strtoul(getenv("SIM_BUILD") ?: "1", 0, 10);
+    return true;
+  }
 };
 extern EspStub ESP;
 
