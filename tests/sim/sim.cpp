@@ -1,4 +1,4 @@
-// Runs smart_home.ino unchanged, with its web server on 127.0.0.1:$SIM_PORT and
+// Runs src/main.cpp unchanged, with its web server on 127.0.0.1:$SIM_PORT and
 // its flash in $SIM_DIR. /__sim reports and controls the simulated hardware.
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -10,8 +10,7 @@
 #include <sstream>
 
 #include <Arduino.h>
-void setRelay(int index, bool on);  // the Arduino build generates this
-#include "../../smart_home/smart_home.ino"
+#include "../../src/main.cpp"
 
 SerialStub Serial;
 EspStub ESP;
@@ -91,11 +90,16 @@ static void dispatch(AsyncWebServerRequest &r) {
   for (auto &route : server.routes)
     if (route.path == r.path && (route.methods & r.method)) return route.handler(&r);
   if (server.files.filter(&r) && r.path.find("..") == std::string::npos) {
-    std::ifstream f(std::string(getenv("SIM_WWW")) + (r.path == "/" ? "/index.html" : r.path), std::ios::binary);
-    std::stringstream body;
-    if (f && body << f.rdbuf()) {
-      r.send(200, r.path == "/" ? "text/html" : "font/woff2", "");
+    std::string name = r.path == "/" ? "/index.html" : r.path, extension = name.substr(name.find_last_of("./"));
+    const char *type = extension == ".html" ? "text/html" : extension == ".js" ? "text/javascript"
+                     : extension == ".css" ? "text/css" : "font/woff2";
+    for (const char *suffix : {"", ".gz"}) {
+      std::ifstream f(std::string(getenv("SIM_WWW")) + name + suffix, std::ios::binary);
+      std::stringstream body;
+      if (!f || !(body << f.rdbuf())) continue;
+      r.send(200, type, "");
       r.body = body.str();
+      if (*suffix) r.encoding = "Content-Encoding: gzip\r\n";
       return;
     }
   }
@@ -106,7 +110,7 @@ static std::vector<std::pair<int, AsyncWebServerRequest>> streaming;
 
 static void finish(int fd, const AsyncWebServerRequest &r) {
   std::string out = "HTTP/1.1 " + std::to_string(r.code) + " x\r\nContent-Type: " + r.type +
-                    "\r\nConnection: close\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n\r\n" + r.body;
+                    "\r\n" + r.encoding + "Connection: close\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n\r\n" + r.body;
   for (size_t at = 0; at < out.size();) {
     ssize_t n = write(fd, out.data() + at, out.size() - at);
     if (n <= 0) break;

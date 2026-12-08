@@ -10,7 +10,11 @@ class File {
   File() {}
   explicit File(FILE *f) : f_(f, [](FILE *p) { if (p) fclose(p); }) { if (!f) f_.reset(); }
   explicit operator bool() const { return (bool)f_; }
-  bool seek(unsigned long p, SeekMode m) { return fseek(f_.get(), p, m) == 0; }
+  bool seek(unsigned long p, SeekMode m) {  // SPIFFS stops at the end of the file
+    size_t end = size();
+    fseek(f_.get(), std::min((size_t)p, end), m);
+    return p <= end;
+  }
   size_t write(const uint8_t *d, size_t n) { simYield(); return fwrite(d, 1, n, f_.get()); }
   size_t write(uint8_t c) { return write(&c, 1); }
   size_t read(uint8_t *d, size_t n) { simYield(); return fread(d, 1, n, f_.get()); }

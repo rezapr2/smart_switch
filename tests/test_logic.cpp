@@ -1,8 +1,8 @@
-// Unit tests for smart_home/logic.h.
+// Unit tests for include/logic.h.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
-#include "../smart_home/logic.h"
+#include "../include/logic.h"
 
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
@@ -43,7 +43,7 @@ int main() {
   CHECK(isDue(e, 0, 705) && !isDue(e, 0, 704) && !isDue(e, 0, 706));
   CHECK(parseScenario("1800000000", "1", "1", "1", e) && runsOnlyOnce(e));
   CHECK(!isDue(e, 1799999999, 0) && isDue(e, 1800000000, 0) && isDue(e, 1800000001, 0));
-  e.tp = SCENARIO_DISABLED;
+  e.tp = 0;
   CHECK(!isDue(e, UINT32_MAX, 705));
 
   CHECK(isValidDateTime(2028, 2, 29, 23, 59, 59) && !isValidDateTime(2027, 2, 29, 0, 0, 0));

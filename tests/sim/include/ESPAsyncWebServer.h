@@ -9,7 +9,7 @@ typedef std::function<size_t(uint8_t *, size_t, size_t)> Filler;
 class AsyncWebServerRequest {
  public:
   int method = 0, code = 0, sends = 0;
-  std::string path, type, body;
+  std::string path, type, body, encoding;
   std::map<std::string, String> args, headers;  // header names are lower case
   Filler filler;
   const String &get(const std::map<std::string, String> &m, std::string k) const {

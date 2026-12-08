@@ -22,7 +22,6 @@ struct ScenarioEvent {
 };
 static_assert(sizeof(ScenarioEvent) == 72, "ScenarioEvent is a storage format");
 
-constexpr int16_t SCENARIO_DISABLED = 0;
 constexpr int16_t SCENARIO_ONCE = 1;
 constexpr int16_t SCENARIO_TIME_OF_DAY = 2;
 

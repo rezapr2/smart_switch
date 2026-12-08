@@ -1,5 +1,6 @@
 // Gold Atlas smart home relay controller (ESP8266). See README.md.
 
+#include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <FS.h>
 #include <Wire.h>
@@ -19,7 +20,7 @@
 
 // ---- Board ------------------------------------------------------------------
 
-// Build with -DBLACK_BOARD=1 for the black boards (see README.md).
+// Set by the "black" environment in platformio.ini.
 #ifndef BLACK_BOARD
 #define BLACK_BOARD 0
 #endif
@@ -35,8 +36,11 @@ const int SW_Pin = 3;                      // button to ground (shared with seri
 const int AUTO_OFF_RELAY = 8;  // this relay switches itself off...
 const uint32_t AUTO_OFF_MS = 5UL * 60UL * 1000UL;  // ...after this long
 
-const unsigned long TABLE_SIZE = 8192;
-const char *const DB_FILE = "/db/scenario.db";
+const unsigned long MAX_SCHEDULES = 113;
+const unsigned long TABLE_SIZE = EDB_HEADER_SPAN + MAX_SCHEDULES * (sizeof(ScenarioEvent) + 3);
+const char *const DB_FILE = "/db/schedules.db";
+const char *const DB_TEMP_FILE = "/db/schedules.new";
+const char *const OLD_DB_FILE = "/db/scenario.db";  // from before EDB 2.0
 const char *const CONFIG_FILE = "/system/config.txt";
 const char *const CONFIG_TEMP_FILE = "/system/config.new";
 
@@ -91,6 +95,7 @@ Button button;
 
 File dbFile;
 bool dbReady = false;
+bool scheduleExists[MAX_SCHEDULES + 1] = {};  // by id, so handlers need not read flash
 volatile bool storageBusy = false;  // loop() is using flash: handlers must not
 
 struct StorageLock {
@@ -99,15 +104,14 @@ struct StorageLock {
 };
 
 void dbWrite(unsigned long address, const byte *data, unsigned int size) {
-  dbFile.seek(address, SeekSet);
+  if (!dbFile.seek(address, SeekSet)) return;
   dbFile.write(data, size);
   dbFile.flush();
 }
 
 void dbRead(unsigned long address, byte *data, unsigned int size) {
   memset(data, 0, size);
-  dbFile.seek(address, SeekSet);
-  dbFile.read(data, size);
+  if (dbFile.seek(address, SeekSet)) dbFile.read(data, size);
 }
 
 EDB db(&dbWrite, &dbRead);
@@ -124,39 +128,80 @@ const uint8_t MAX_CHANGES = 8;
 ScheduleChange changes[MAX_CHANGES];
 volatile uint8_t changeCount = 0;
 
-bool openExistingDatabase() {
+bool addSchedule(ScenarioEvent &event) {
+  unsigned long id;
+  if (db.appendRec(EDB_REC event, &id) != EDB_OK) return false;
+  scheduleExists[id] = true;
+  return true;
+}
+
+void deleteSchedule(unsigned long id) {
+  db.deleteRec(id);
+  scheduleExists[id] = false;
+}
+
+bool openDatabaseFile() {
   dbFile = storage.open(DB_FILE, "r+");
   if (!dbFile) return false;
-  if (dbFile.size() >= sizeof(EDB_Header) && db.open(0) == EDB_OK &&
-      db.limit() == (TABLE_SIZE - sizeof(EDB_Header)) / sizeof(ScenarioEvent) &&
-      dbFile.size() >= sizeof(EDB_Header) + db.count() * sizeof(ScenarioEvent))
-    return true;
-  dbFile.close();
-  return false;
+  if (dbFile.size() < TABLE_SIZE || db.open(0) != EDB_OK ||
+      db.recSize() != sizeof(ScenarioEvent) || db.limit() != MAX_SCHEDULES) {
+    dbFile.close();
+    return false;
+  }
+  for (unsigned long id = 1; id <= MAX_SCHEDULES; id++) scheduleExists[id] = db.isLive(id);
+  return true;
+}
+
+// The file gets its full size at once: EDB leaves gaps as it adds records, and
+// SPIFFS cannot write past the end of a file.
+bool createDatabaseFile(const char *path) {
+  dbFile = storage.open(path, "w+");
+  if (!dbFile) return false;
+  const uint8_t zeros[64] = {};
+  for (size_t left = TABLE_SIZE; left > 0;) {
+    size_t count = std::min(left, sizeof(zeros));
+    if (dbFile.write(zeros, count) != count) return false;
+    left -= count;
+  }
+  return db.create(0, TABLE_SIZE, sizeof(ScenarioEvent)) == EDB_OK;
+}
+
+// Copies the schedules of the previous firmware. Returns false if they were
+// readable but could not be stored.
+bool importOldSchedules() {
+  struct {
+    uint8_t flag, padding[3];
+    uint32_t count, recordSize, tableSize;
+  } header;
+  File file = storage.open(OLD_DB_FILE, "r");
+  if (!file) return true;
+  bool ok = true;
+  if (file.read((uint8_t *)&header, sizeof(header)) == sizeof(header) && header.flag == EDB_FLAG &&
+      header.recordSize == sizeof(ScenarioEvent) && header.count <= MAX_SCHEDULES) {
+    for (uint32_t i = 0; i < header.count && ok; i++) {
+      ScenarioEvent event;
+      if (file.read((uint8_t *)&event, sizeof(event)) != sizeof(event)) break;
+      ok = addSchedule(event);
+    }
+  }
+  file.close();
+  return ok;
 }
 
 // Never fatal: without a database the device still works, just without schedules.
 void openDatabase() {
   if (storage.exists(DB_FILE)) {
-    dbReady = openExistingDatabase();
+    dbReady = openDatabaseFile();
     if (dbReady) return;
     LOG("Schedule database is damaged, recreating it\n");
     storage.remove(DB_FILE);
   }
-  dbFile = storage.open(DB_FILE, "w+");
-  dbReady = dbFile && db.create(0, TABLE_SIZE, sizeof(ScenarioEvent)) == EDB_OK;
-  if (!dbReady) LOG("Could not create the schedule database\n");
-}
-
-bool deleteSchedule(unsigned long id) {
-  if (db.deleteRec(id) == EDB_OK) return true;
-  // Could not remove it (low memory): at least make sure it never runs again.
-  ScenarioEvent event;
-  if (db.readRec(id, EDB_REC event) == EDB_OK) {
-    event.tp = SCENARIO_DISABLED;
-    db.updateRec(id, EDB_REC event);
-  }
-  return false;
+  // Takes its real name once complete, so that losing power midway starts over.
+  bool created = createDatabaseFile(DB_TEMP_FILE) && importOldSchedules();
+  if (dbFile) dbFile.close();
+  dbReady = created && storage.rename(DB_TEMP_FILE, DB_FILE) && openDatabaseFile();
+  if (dbReady) storage.remove(OLD_DB_FILE);
+  else LOG("Could not create the schedule database\n");
 }
 
 void applyScheduleChanges() {
@@ -165,10 +210,13 @@ void applyScheduleChanges() {
     if (dbReady) {
       StorageLock lock;
       switch (change.action) {
-        case SCHEDULE_ADD: db.appendRec(EDB_REC change.event); break;
+        case SCHEDULE_ADD: addSchedule(change.event); break;
         case SCHEDULE_UPDATE: db.updateRec(change.id, EDB_REC change.event); break;
         case SCHEDULE_DELETE: deleteSchedule(change.id); break;
-        case SCHEDULE_CLEAR: db.clear(); break;
+        case SCHEDULE_CLEAR:
+          db.clear();
+          memset(scheduleExists, 0, sizeof(scheduleExists));
+          break;
       }
     }
     // Handlers may have queued more at the end during the flash access.
@@ -176,6 +224,8 @@ void applyScheduleChanges() {
     changeCount = changeCount - 1;
   }
 }
+
+void setRelay(int index, bool on);
 
 // Evaluates every schedule once per clock minute.
 void runSchedules() {
@@ -187,21 +237,17 @@ void runSchedules() {
   uint32_t hhmm = toHhmm(clockNow.hour(), clockNow.minute());
 
   StorageLock lock;
-  unsigned long id = 1;
-  while (id <= db.count()) {
+  for (unsigned long id = 1; id <= MAX_SCHEDULES; id++) {
     ScenarioEvent event;
-    if (db.readRec(id, EDB_REC event) != EDB_OK) break;
-    if (isDue(event, epoch, hhmm)) {
-      LOG("Running schedule %lu\n", id);
-      for (int i = 0; i < relayCount; i++) {
-        if (event.rl[i] == '\0') break;
-        if (event.rl[i] == '1') setRelay(i, true);
-        if (event.rl[i] == '0') setRelay(i, false);
-      }
-      // Deleting moves the following schedules down, so `id` is then the next one.
-      if (runsOnlyOnce(event) && deleteSchedule(id)) continue;
+    if (!scheduleExists[id] || db.readRec(id, EDB_REC event) != EDB_OK) continue;
+    if (!isDue(event, epoch, hhmm)) continue;
+    LOG("Running schedule %lu\n", id);
+    for (int i = 0; i < relayCount; i++) {
+      if (event.rl[i] == '\0') break;
+      if (event.rl[i] == '1') setRelay(i, true);
+      if (event.rl[i] == '0') setRelay(i, false);
     }
-    id++;
+    if (runsOnlyOnce(event)) deleteSchedule(id);
   }
 }
 
@@ -332,6 +378,8 @@ void factoryReset() {
   storage.remove(CONFIG_FILE);
   storage.remove(CONFIG_TEMP_FILE);
   storage.remove(DB_FILE);
+  storage.remove(DB_TEMP_FILE);
+  storage.remove(OLD_DB_FILE);
   ESP.restart();
 }
 
@@ -464,6 +512,7 @@ String scheduleToJson(unsigned long id, const ScenarioEvent &event) {
 void sendAllSchedules(AsyncWebServerRequest *request) {
   struct Progress {
     unsigned long next = 1;
+    bool any = false;
     String text = "[";
     size_t sent = 0;
     bool finished = false;
@@ -476,16 +525,19 @@ void sendAllSchedules(AsyncWebServerRequest *request) {
       if (p.sent == p.text.length()) {
         if (p.finished) break;
         if (storageBusy) return filled ? filled : RESPONSE_TRY_AGAIN;
-        ScenarioEvent event;
-        if (p.next <= db.count() && db.readRec(p.next, EDB_REC event) == EDB_OK) {
-          p.text = p.next > 1 ? "," : "";
-          p.text += scheduleToJson(p.next, event);
-          p.next++;
-        } else {
+        p.text = "";
+        p.sent = 0;
+        if (p.next > MAX_SCHEDULES) {
           p.text = "]";
           p.finished = true;
+          continue;
         }
-        p.sent = 0;
+        unsigned long id = p.next++;
+        ScenarioEvent event;
+        if (!scheduleExists[id] || db.readRec(id, EDB_REC event) != EDB_OK) continue;
+        if (p.any) p.text = ",";
+        p.text += scheduleToJson(id, event);
+        p.any = true;
       }
       size_t count = std::min(size - filled, (size_t)p.text.length() - p.sent);
       memcpy(buffer + filled, p.text.c_str() + p.sent, count);
@@ -503,7 +555,7 @@ void handleDb(AsyncWebServerRequest *request) {
   const String &action = request->arg("action");
   if (action == "selectAll") return sendAllSchedules(request);
   if (action == "countRecords") return reply(request, 200, String(db.count()));
-  if (action == "recordLimit") return reply(request, 200, String(db.limit()));
+  if (action == "recordLimit") return reply(request, 200, String(MAX_SCHEDULES));
 
   ScheduleChange change = {};
   bool needsId = false, needsEvent = false;
@@ -526,7 +578,7 @@ void handleDb(AsyncWebServerRequest *request) {
 
   if (needsId) {
     uint32_t id;
-    if (!parseUint(request->arg("id").c_str(), db.count(), id) || id < 1)
+    if (!parseUint(request->arg("id").c_str(), MAX_SCHEDULES, id) || !scheduleExists[id])
       return reply(request, 404, "404: No such schedule");
     change.id = id;
   }
@@ -540,7 +592,7 @@ void handleDb(AsyncWebServerRequest *request) {
       !parseScenario(request->arg("rt").c_str(), request->arg("tp").c_str(),
                      request->arg("rp").c_str(), request->arg("rl").c_str(), change.event))
     return reply(request, 400, "400: Invalid schedule");
-  if (change.action == SCHEDULE_ADD && db.count() + changeCount >= db.limit())
+  if (change.action == SCHEDULE_ADD && db.count() + changeCount >= MAX_SCHEDULES)
     return reply(request, 409, "409: Too many schedules");
 
   changes[changeCount] = change;

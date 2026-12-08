@@ -5,27 +5,36 @@ Firmware for the Gold Atlas smart home controller: an ESP8266 that switches up t
 
 | Path | Contents |
 |---|---|
-| `smart_home/` | Firmware. `logic.h` holds the parts that do not depend on hardware |
-| `smart_home/data/dist/` | Setup page served by the device (Persian, no build step) |
-| `scripts/` | Install the toolchain, build |
+| `src/`, `include/` | Firmware, a [PlatformIO](https://platformio.org) project |
+| `web/` | Setup page served by the device: a React app, in Persian |
+| `scripts/` | Builds the setup page as part of the PlatformIO build |
 | `tests/` | Tests that run the firmware on a computer, against simulated hardware |
 
 ## Build and flash
 
-Needs [arduino-cli](https://arduino.github.io/arduino-cli/) and, for the setup page, [esptool](https://github.com/espressif/esptool).
+Needs PlatformIO (the VS Code extension or the command line) and, for the setup page,
+[Node.js](https://nodejs.org) 20.19+, 22.12+ or newer.
 
 ```sh
-scripts/setup.sh           # once: installs the tested core and library versions
-scripts/build.sh           # or: scripts/build.sh --black
-arduino-cli upload -b esp8266:esp8266:nodemcuv2:eesz=4M2M -p PORT --input-dir build smart_home
-esptool.py --port PORT write_flash 0x200000 build/spiffs.bin
+pio run -t upload      # firmware
+pio run -t uploadfs    # setup page: builds web/ first
+pio device monitor
 ```
 
-- **Black boards** use a different data pin: build with `--black`.
-- The default is a 4 MB board with a 2 MB file system. For another board, set `FQBN`
-  when building, and use the address that `build.sh` prints.
-- **Flashing `spiffs.bin` erases the device's settings and schedules.** The firmware
-  on its own keeps them.
+- **Black boards** use a different data pin: add `-e black`.
+- `platformio.ini` assumes a 4 MB NodeMCU-style board. Change `board` and
+  `board_build.ldscript` for another.
+- **`uploadfs` erases the device's settings and schedules.** `upload` keeps them, and
+  converts schedules saved by older firmware.
+
+## Change the setup page
+
+```sh
+tests/run.sh serve                                     # a simulated device, in one terminal
+cd web && DEVICE=http://127.0.0.1:8080 npm run dev     # the page, in another
+```
+
+Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 
 ## Set up a device
 
@@ -75,8 +84,8 @@ Relay 8 switches itself off 5 minutes after being switched on in any way.
 | `rp` | For `tp=2`. `1`: every day. `0`: once |
 | `rl` | One character per relay: `1` on, `0` off, anything else unchanged |
 
-An `id` is a position in the list, so it changes when an earlier schedule is deleted or
-a one-time schedule runs. Fetch the list again before using one.
+A schedule keeps its `id`. Once it is deleted, or a one-time schedule has run, a new
+schedule may be given the same `id`.
 
 ### Other
 

@@ -1,9 +1,11 @@
 """End-to-end tests: drives the simulated device (see sim/) over HTTP."""
+import gzip
 import http.client
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ import unittest
 from urllib.parse import urlencode
 
 SIM = sys.argv.pop(1)
-WWW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "smart_home", "data", "dist")
+WWW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "dist")
 KEY = "secret-key-1"
 SETUP = {"anm": "Home", "anp": "password1", "cmp": "1", "acp": KEY}
 
@@ -260,11 +262,15 @@ class DeviceTest(unittest.TestCase):
         self.wait(lambda: self.schedules()[1] == {"id": 2, "rt": 230, "tp": 2, "rp": 0, "rl": "01"})
         self.assertEqual(json.loads(self.db("selectRec", id=3)[1])["rl"], "1" * 64)
         self.assertEqual(self.db("deleteOneRecord", id=1), (200, "true"))
-        self.wait(lambda: [s["rt"] for s in self.schedules()] == [230, 300])
-        for id in ("0", "3", "-1", "x", ""):
+        self.wait(lambda: [(s["id"], s["rt"]) for s in self.schedules()] == [(2, 230), (3, 300)])
+        for id in ("0", "1", "4", "114", "-1", "x", ""):
             self.assertEqual(self.db("deleteOneRecord", id=id)[0], 404, id)
+        self.add(400, "1")  # takes the free place
+        self.assertEqual([(s["id"], s["rt"]) for s in self.schedules()], [(1, 400), (2, 230), (3, 300)])
         self.assertEqual(self.db("deleteAll"), (200, "true"))
         self.wait(lambda: self.schedules() == [])
+        self.add(500, "1")
+        self.assertEqual([(s["id"], s["rt"]) for s in self.schedules()], [(1, 500)])
 
     def test_bad_schedules_are_rejected(self):
         self.boot_configured()
@@ -288,24 +294,66 @@ class DeviceTest(unittest.TestCase):
         self.wait(lambda: self.restarts() == 1)
         self.assertEqual(self.schedules()[0]["rl"], "101")
 
+    def write_file(self, name, content):
+        with open(os.path.join(self.dir, name), "wb") as f:
+            f.write(content)
+
+    def power_off(self):
+        self.process.kill()
+        self.process.wait()
+        self.process = None
+
     def test_damaged_schedule_file_does_not_stop_startup(self):
-        for content in (b"", b"garbage", b"\xdb" + b"\xff" * 500, os.urandom(4000)):
-            with open(os.path.join(self.dir, "_db_scenario.db"), "wb") as f:
-                f.write(content)
+        for name in ("_db_schedules.db", "_db_scenario.db"):
+            for content in (b"", b"garbage", b"\xdb" + b"\xff" * 500, os.urandom(9000)):
+                for old in ("_db_schedules.db", "_db_scenario.db"):
+                    if os.path.exists(os.path.join(self.dir, old)):
+                        os.remove(os.path.join(self.dir, old))
+                self.write_file(name, content)
+                self.boot_configured()
+                self.assertEqual(self.sim()["ap"], "Home")
+                self.assertEqual(self.schedules(), [])
+                self.add(700, "1")
+                self.power_off()
+
+    @staticmethod
+    def old_schedule_file(records, count=None):
+        """The file as written by the original firmware."""
+        data = struct.pack("<B3xIII", 0xDB, len(records) if count is None else count, 72, 8192)
+        for rt, tp, rp, rl in records:
+            data += struct.pack("<Ihh64s", rt, tp, rp, rl)
+        return data
+
+    def test_schedules_from_the_original_firmware_are_imported(self):
+        self.write_file("_db_scenario.db", self.old_schedule_file([
+            (700, 2, 1, b"1x0\0garbage left by strcpy"), (1900000000, 1, 0, b"01"), (2330, 2, 0, b"1" * 64)]))
+        self.write_file("_db_schedules.new", b"left over from losing power during an import")
+        expected = [{"id": 1, "rt": 700, "tp": 2, "rp": 1, "rl": "1x0"},
+                    {"id": 2, "rt": 1900000000, "tp": 1, "rp": 0, "rl": "01"},
+                    {"id": 3, "rt": 2330, "tp": 2, "rp": 0, "rl": "1" * 64}]
+        for _ in range(2):  # the second time, from the new file
             self.boot_configured()
-            self.assertEqual(self.sim()["ap"], "Home")
-            self.add(700, "1")
-            self.process.kill()
-            self.process.wait()
-            self.process = None
+            self.assertEqual(self.schedules(), expected)
+            self.assertEqual(sorted(n for n in os.listdir(self.dir) if n.startswith("_db")), ["_db_schedules.db"])
+            self.power_off()
+
+    def test_full_schedule_file_from_the_original_firmware_is_imported(self):
+        self.write_file("_db_scenario.db", self.old_schedule_file([(i, 2, 1, b"1") for i in range(113)]))
+        self.boot_configured()
+        self.assertEqual([s["rt"] for s in self.schedules()], list(range(113)))
+
+    def test_truncated_schedule_file_from_the_original_firmware(self):
+        self.write_file("_db_scenario.db", self.old_schedule_file([(700, 2, 1, b"1"), (800, 2, 1, b"1")], count=5)[:-10])
+        self.boot_configured()
+        self.assertEqual([s["rt"] for s in self.schedules()], [700])
 
     def test_unusable_schedule_file_does_not_stop_startup(self):
-        os.mkdir(os.path.join(self.dir, "_db_scenario.db"))
-        os.mkdir(os.path.join(self.dir, "_db_scenario.db", "x"))
+        os.mkdir(os.path.join(self.dir, "_db_schedules.new"))  # cannot be opened as a file
         self.boot_configured()
         self.assertEqual(self.command("set_on", value="1"), (200, "true"))
         self.assertEqual(self.outputs(), "10000000")
         self.assertEqual(self.db("selectAll")[0], 503)
+        self.assertEqual(self.db("deleteAll")[0], 503)
 
     def test_many_requests_at_once(self):
         self.boot_configured()
@@ -388,9 +436,7 @@ class DeviceTest(unittest.TestCase):
             self.assertEqual(self.request("/configsave", SETUP, "POST")[0], 403)
             self.assertEqual(self.request("/configsave", SETUP, "POST", {"X-Access-Key": ""})[0], 403)
             self.assertEqual(self.request("/configsave")[0], 404)
-            self.process.kill()
-            self.process.wait()
-            self.process = None
+            self.power_off()
 
     # -- configuration
 
@@ -401,13 +447,22 @@ class DeviceTest(unittest.TestCase):
         self.boot()
         self.assertEqual(self.request("/config"), (200, "0"))
         self.assertEqual(self.sim()["ap"], "GoldAtlas_123456")
-        self.assertIn("<form", self.request("/")[1])
         self.assertEqual(self.configure(**{**SETUP, "cmp": "2", "wnm": "Router", "wnp": "p" * 63, "mbl": "0912"}), (200, "true"))
         self.wait(lambda: self.restarts() == 1)
         self.assertEqual(self.request("/config"), (200, "1"))
         state = self.sim()
         self.assertEqual((state["ap"], state["ap_password"], state["sta"]), ("Home", "password1", "Router"))
         self.assertEqual(self.status()["count"], 16)
+
+    def test_setup_page_is_served(self):
+        self.boot()
+        for path, expected in (("/", b'id="root"'), ("/app.js", b"configsave"), ("/index.css", b"@font-face")):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request("GET", path)
+            response = connection.getresponse()
+            self.assertEqual((response.status, response.getheader("Content-Encoding")), (200, "gzip"), path)
+            self.assertIn(expected, gzip.decompress(response.read()))
+            connection.close()
 
     def test_longest_values_are_all_kept(self):
         self.boot()
@@ -456,9 +511,7 @@ class DeviceTest(unittest.TestCase):
             self.boot()
             self.assertEqual(self.request("/config"), (200, "0"), config)
             self.assertEqual(self.sim()["ap"], "GoldAtlas_123456")
-            self.process.kill()
-            self.process.wait()
-            self.process = None
+            self.power_off()
 
     def test_power_loss_while_saving(self):
         self.write_config(SETUP)

@@ -1,0 +1,86 @@
+@font-face {
+  font-family: Vazir;
+  src: url('./fonts/vazirfd.woff2') format('woff2');
+  font-display: swap;
+}
+
+:root {
+  --text: #20242c;
+  --muted: #555c69;
+  --border: #a3aab7;
+  --accent: #8a5a00;
+  --error: #b00020;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 16px;
+  background: #eef0f3;
+  color: var(--text);
+  font: 16px/1.8 Vazir, Tahoma, sans-serif;
+}
+
+main {
+  max-width: 460px;
+  margin: 0 auto;
+  padding: 20px;
+  background: #fff;
+  border-radius: 12px;
+}
+
+h1 { margin: 0 0 8px; font-size: 20px; text-align: center; }
+h1:focus { outline: none; }
+p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+:focus-visible { outline: 3px solid #d9a441; outline-offset: 1px; }
+
+/* Text the user typed. Vazir would draw its digits as Persian ones. */
+.typed { font-family: system-ui, sans-serif; }
+
+.progress { display: flex; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+.progress li { flex: 1; height: 4px; border-radius: 2px; background: #dfe2e8; }
+.progress .reached { background: var(--accent); }
+.position { margin: 0; text-align: center; }
+
+.field { margin-top: 14px; }
+.field p { margin: 4px 0 0; }
+
+.field .typed {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font-size: 16px;
+  direction: ltr;
+  text-align: left;
+}
+.field .typed[aria-invalid] { border-color: var(--error); }
+.field .typed:disabled { background: #eef0f3; }
+
+.check { display: flex; gap: 8px; align-items: flex-start; margin-top: 14px; font-size: 14px; }
+.check input { flex: none; margin-top: 6px; }
+
+p.error { color: var(--error); }
+
+dl { margin: 12px 0 0; }
+dt { color: var(--muted); font-size: 14px; }
+dd { margin: 0 0 8px; overflow-wrap: anywhere; }
+
+button {
+  width: 100%;
+  margin-top: 16px;
+  padding: 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+button.back { margin-top: 8px; background: #e3e6eb; color: var(--text); }
+button:disabled { opacity: 0.6; cursor: default; }
