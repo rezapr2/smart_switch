@@ -17,6 +17,8 @@
 
 #include <functional>
 #include <memory>
+#include <numeric>
+#include <vector>
 
 #include "logic.h"
 #include "ota_key.h"
@@ -51,6 +53,7 @@ const uint32_t AUTO_OFF_MS = 5UL * 60UL * 1000UL;  // ...after this long
 
 const uint32_t RELAY_STEP_MS = 60;  // between switching one relay and the next
 const size_t MAX_REQUEST = 4096;    // bytes, other than for updates
+const size_t MAX_NETWORKS = 20;     // listed on the setup page
 
 const unsigned long MAX_SCHEDULES = 113;
 const unsigned long TABLE_SIZE = EDB_HEADER_SPAN + MAX_SCHEDULES * (sizeof(ScenarioEvent) + 3);
@@ -110,6 +113,9 @@ DateTime setClockTo;
 bool saveConfigPending = false;
 Config configToSave;
 uint32_t saveConfigAt = 0;
+
+bool scanPending = false;  // until loop() has finished looking for Wi-Fi networks
+String networksJson;       // those found last, empty if it never worked
 
 Button button;
 WifiRetry wifiRetry;
@@ -889,6 +895,15 @@ void handleConfigSave(AsyncWebServerRequest *request) {
   reply(request, 200, "true");
 }
 
+// Lists the Wi-Fi networks in reach, for the setup page. Replies 202 while still looking.
+void handleNetworks(AsyncWebServerRequest *request) {
+  if (configured) return reply(request, 403, "403: Already configured");
+  if (isFromForeignWebPage(request)) return reply(request, 403, "403: Forbidden");
+  if (!networksJson.length() || request->arg("refresh") == "1") scanPending = true;
+  if (scanPending) return reply(request, 202, "202: Searching");
+  request->send(200, "application/json", networksJson);
+}
+
 bool authorizeUpdate(AsyncWebServerRequest *request) {
   if (config.acp[0]) return authorize(request);
   reply(request, 403, "403: Updates need a device with an access password");
@@ -972,6 +987,7 @@ void startServer() {
     request->send(200, "application/json", configured ? "1" : "0");
   });
   server.on("/configsave", HTTP_POST, handleConfigSave);
+  server.on("/networks", HTTP_GET, handleNetworks);
   server.on("/command", HTTP_ANY, handleCommand);
   server.on("/db", HTTP_ANY, handleDb);
   server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -1010,6 +1026,47 @@ void updateWifi() {
     case WifiRetry::GIVE_UP: WiFi.disconnect(false, false); break;       // stops it from searching
     case WifiRetry::NONE: break;
   }
+}
+
+// Keeps the results of a scan: strongest first, and each name once, as several
+// access points can share one.
+void storeNetworks(int count) {
+  std::vector<int> order(count);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [](int a, int b) { return WiFi.RSSI(a) > WiFi.RSSI(b); });
+
+  JsonDocument doc;
+  JsonArray list = doc.to<JsonArray>();
+  for (int i : order) {
+    if (list.size() >= MAX_NETWORKS) break;
+    String name = WiFi.SSID(i);
+    bool skip = !name.length();  // hidden
+    for (JsonObject other : list) skip = skip || strcmp(other["name"] | "", name.c_str()) == 0;
+    if (skip) continue;
+    JsonObject network = list.add<JsonObject>();
+    network["name"] = name.c_str();
+    network["open"] = WiFi.encryptionType(i) == ENC_TYPE_NONE;
+  }
+  String json;
+  serializeJson(doc, json);
+  networksJson = json;
+}
+
+void scanNetworksIfRequested() {
+  static bool scanning = false;
+  if (!scanPending) return;
+  if (!scanning) {
+    scanning = true;
+    WiFi.scanNetworks(true);  // in the background
+    return;
+  }
+  int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING) return;
+  if (count >= 0) storeNetworks(count);
+  else LOG("Could not look for Wi-Fi networks\n");
+  WiFi.scanDelete();
+  scanning = false;
+  scanPending = false;
 }
 
 void updateStatistics() {
@@ -1069,6 +1126,7 @@ void loop() {
   saveConfigIfRequested();
   checkUpdate();
   updateWifi();
+  scanNetworksIfRequested();
   updateStatistics();
   updateLed();
   delay(2);

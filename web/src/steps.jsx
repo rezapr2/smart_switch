@@ -1,8 +1,9 @@
+import { useState } from 'react';
 import Field from './Field.jsx';
 import { MAX_MODULES } from './config.js';
 
 // Each step gets `bind(name)`, which connects an input to a setting, along with
-// all the current `values`.
+// all the current `values`, and the `search` for Wi-Fi networks.
 
 function Welcome({ bind }) {
   return (
@@ -23,12 +24,48 @@ function AccessPoint({ bind }) {
   );
 }
 
-function Modem({ bind }) {
+// Longer than any network's name.
+const OTHER = 'a network that is not in the list';
+
+function Modem({ bind, values, setValue, search }) {
+  const { networks, searching, failed, refresh } = search;
+  const { wnm } = values;
+  const isListed = networks.some(({ name }) => name === wnm);
+  const [typing, setTyping] = useState(wnm !== '' && !isListed);
+  const isOpen = !typing && networks.some(({ name, open }) => name === wnm && open);
+
+  function choose(name) {
+    setTyping(name === OTHER);
+    setValue('wnm', name === OTHER ? '' : name);
+    if (name === '' || networks.some((network) => network.name === name && network.open)) setValue('wnp', '');
+  }
+
   return (
     <>
       <p>اتصال به مودم برای کنترل دستگاه از طریق شبکه خانگی است. می‌توانید از این مرحله صرف نظر کنید.</p>
-      <Field label="نام مودم شما" maxLength={32} {...bind('wnm')} />
-      <Field label="رمز مودم شما" maxLength={64} {...bind('wnp')} />
+      <Field
+        as="select"
+        label="مودم شما"
+        hint="فقط شبکه‌های ۲٫۴ گیگاهرتز نمایش داده می‌شوند."
+        {...(typing ? {} : bind('wnm'))}
+        value={typing ? OTHER : wnm}
+        onChange={(event) => choose(event.target.value)}
+      >
+        <option value="">بدون مودم</option>
+        {!typing && wnm && !isListed && <option value={wnm}>{wnm}</option>}
+        {networks.map(({ name, open }) => (
+          <option key={name} value={name}>{open ? `${name} (بدون رمز)` : name}</option>
+        ))}
+        <option value={OTHER}>شبکه دیگر (وارد کردن نام)</option>
+      </Field>
+      <p className="search" role="status">
+        {searching && 'در حال جستجوی شبکه‌ها…'}
+        {failed && 'جستجوی شبکه‌ها انجام نشد. دوباره جستجو کنید یا نام مودم را وارد کنید.'}
+        {!searching && !failed && networks.length === 0 && 'هیچ شبکه‌ای پیدا نشد.'}
+      </p>
+      <button type="button" className="back" disabled={searching} onClick={refresh}>جستجوی دوباره</button>
+      {typing && <Field label="نام مودم شما" maxLength={32} {...bind('wnm')} />}
+      {(typing || (wnm && !isOpen)) && <Field label="رمز مودم شما" maxLength={64} {...bind('wnp')} />}
     </>
   );
 }

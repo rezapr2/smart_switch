@@ -83,4 +83,6 @@ button {
   cursor: pointer;
 }
 button.back { margin-top: 8px; background: #e3e6eb; color: var(--text); }
+.search { margin: 8px 0 0; }
+.search:empty { display: none; }
 button:disabled { opacity: 0.6; cursor: default; }

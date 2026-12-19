@@ -66,8 +66,8 @@ Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 ## Set up a device
 
 1. Connect to the open Wi-Fi network `GoldAtlas_…` and open <http://192.168.2.1>.
-2. Choose the device's own Wi-Fi name and password, the home Wi-Fi (optional), the
-   total number of relay modules, and an access password.
+2. Choose the device's own Wi-Fi name and password, the home Wi-Fi (optional;
+   pick it from the list, or type the name of a hidden one), the total number of relay modules, and an access password.
 
 **Button:**
 
@@ -148,6 +148,7 @@ schedule may be given the same `id`.
 | Path | Result |
 |---|---|
 | `/config` | `1` if the device has been set up, otherwise `0` |
+| `/networks` | Until the device is set up, JSON list of the Wi-Fi networks in reach. `202` while searching: ask again. `refresh=1` searches anew |
 | `/heap` | Free memory in bytes |
 | `GET /update` | JSON: board type, firmware build, and progress of an update |
 | `POST /update` | Takes signed firmware as the request body: see `scripts/ota.py` |

@@ -687,6 +687,28 @@ class DeviceTest(unittest.TestCase):
             self.assertIn(expected, gzip.decompress(response.read()))
             connection.close()
 
+    def test_networks_in_reach_are_listed_for_setup(self):
+        self.boot()
+        self.assertEqual(self.sim()["scans"], 0)
+        self.sim(scan_fails=1)
+        self.assertEqual(self.request("/networks")[0], 202)
+        self.wait(lambda: self.sim()["scans"] >= 1)
+        self.sim(scan_fails=0)
+        self.wait(lambda: self.request("/networks")[0] == 200)
+        expected = [{"name": "Router", "open": False}, {"name": 'مودم "خانه"', "open": False},
+                    {"name": "Cafe", "open": True}, {"name": "Neighbour", "open": False}]
+        self.assertEqual(json.loads(self.request("/networks")[1]), expected)
+        scans = self.sim()["scans"]
+        self.assertEqual(self.request("/networks", {"refresh": 1})[0], 202)
+        self.wait(lambda: self.request("/networks")[0] == 200)
+        self.assertEqual(self.sim()["scans"], scans + 1)
+        self.assertEqual(self.request("/networks", headers={"Origin": "http://evil.com"})[0], 403)
+
+    def test_networks_are_not_listed_once_set_up(self):
+        self.boot_configured()
+        self.assertEqual(self.call("/networks")[0], 403)
+        self.assertEqual(self.sim()["scans"], 0)
+
     def test_longest_values_are_all_kept(self):
         self.boot()
         self.assertEqual(self.configure(anm="a" * 32, anp="b" * 63, wnm="c" * 32, wnp="d" * 64, acp=KEY, mbl="1" * 20, cmp=8), (200, "true"))

@@ -113,13 +113,14 @@ static void control(AsyncWebServerRequest &r) {
     noisy = true;
   }
   if (r.arg("router").length()) WiFi.routerFound = r.arg("router") == "1";
+  if (r.arg("scan_fails").length()) WiFi.scanFails = r.arg("scan_fails") == "1";
   if (r.arg("guests").length()) WiFi.guests = atoi(r.arg("guests").c_str());
   crashRequested = r.arg("crash") == "1";
   r.send(200, "application/json", String("{\"outputs\":\"" + outputs + "\",\"ap\":\"" + WiFi.apName +
          "\",\"ap_password\":\"" + WiFi.apPassword + "\",\"sta\":\"" + WiFi.staName + "\",\"restarts\":" +
          (getenv("SIM_RESTARTS") ?: "0") + ",\"switched\":" + std::to_string(switched) + ",\"most_at_once\":" +
          std::to_string(mostAtOnce) + ",\"attempts\":" + std::to_string(WiFi.attempts) + ",\"given_up\":" +
-         std::to_string(WiFi.givenUp) + "}"));
+         std::to_string(WiFi.givenUp) + ",\"scans\":" + std::to_string(WiFi.scans) + "}"));
 }
 
 static AsyncWebServer::Route *findRoute(const AsyncWebServerRequest &r) {
