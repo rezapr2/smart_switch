@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <issue id="ObsoleteSdkInt">
+        <!-- AAPT only finds the adaptive launcher icon in a -v26 folder, whatever minSdk says -->
+        <ignore path="src/main/res/mipmap-anydpi-v26" />
+    </issue>
+</lint>

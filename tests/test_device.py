@@ -105,13 +105,42 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.db("appendScenario", rt=rt, tp=tp, rp=rp, rl=rl), (200, "true"))
         self.wait(lambda: int(self.db("countRecords")[1]) == before + 1)
 
+    def pass_time(self, seconds):
+        for _ in range(seconds):
+            self.sim(skip=1000)
+            time.sleep(0.02)
+
     def clock(self, text):
-        self.sim(clock="2027-03-05 " + text)
-        time.sleep(0.1)
+        self.sim(clock=text if "-" in text else "2027-03-05 " + text)
+        self.pass_time(4)  # it takes a few readings to be believed
 
     def outputs(self, count=8):
+        """The state of the relays once they have all been switched."""
+        latest, since = None, time.time()
+        while time.time() - since < 0.2:
+            now = self.sim()["outputs"]
+            if now != latest:
+                latest, since = now, time.time()
+            time.sleep(0.02)
+        return latest[:count]
+
+    def press(self, seconds):
+        self.sim(button=1)
+        time.sleep(0.1)
+        self.sim(skip=int(seconds * 1000))
         time.sleep(0.05)
-        return self.sim()["outputs"][:count]
+        self.sim(button=0)
+        time.sleep(0.1)
+
+    def restart(self):
+        before = self.restarts()
+        self.press(2)
+        self.wait(lambda: self.restarts() == before + 1)
+
+    def crash(self):
+        before = self.restarts()
+        self.sim(crash=1)
+        self.wait(lambda: self.restarts() == before + 1)
 
     def restarts(self):
         return self.sim()["restarts"]
@@ -128,7 +157,7 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.outputs(), "00100000")
         self.assertEqual(self.status()["relays"], "00100000")
         self.command("set_on", value="all")
-        self.assertEqual(self.sim()["outputs"], "1" * 8 + "0" * 56)
+        self.assertEqual(self.outputs(64), "1" * 8 + "0" * 56)
         self.command("set_off", value="1")
         self.assertEqual(self.outputs(), "01111111")
         self.command("set_off", value="all")
@@ -140,6 +169,30 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.outputs(64), "0" * 63 + "1")
         self.command("set_on", value="all")
         self.assertEqual(self.outputs(64), "1" * 64)
+        self.command("set_off", value="all")
+        self.assertEqual(self.outputs(64), "0" * 64)
+        self.assertEqual(self.sim()["most_at_once"], 1)
+
+    def test_relays_are_switched_one_after_another(self):
+        self.boot_configured()
+        start = time.time()
+        self.command("set_on", value="all")
+        self.assertEqual(self.outputs(), "1" * 8)
+        self.assertGreater(time.time() - start, 7 * 0.06)
+        self.clock("06:00:00")
+        self.add(700, "01010101")
+        self.clock("07:00:00")
+        self.assertEqual(self.outputs(), "01010101")
+        state = self.sim()
+        self.assertEqual((state["most_at_once"], state["switched"]), (1, 64 + 8 + 4))
+
+    def test_noise_on_the_outputs_is_corrected(self):
+        self.boot_configured()
+        self.command("set_on", value="2")
+        self.assertEqual(self.outputs(), "01000000")
+        self.sim(noise=1)
+        self.sim(noise=4)
+        self.wait(lambda: self.sim()["outputs"][:8] == "01000000")
 
     def test_bad_relay_numbers_are_rejected(self):
         self.boot_configured()
@@ -149,13 +202,113 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.command("nonsense")[0], 400)
         self.assertEqual(self.call("/command")[0], 400)
 
-    def test_restart_with_relays_on_switches_every_module_off(self):
+    # -- restarts
+
+    def test_relays_stay_as_they_are_through_a_restart(self):
+        self.boot_configured(cmp=8)
+        for relay in (1, 3, 32, 33, 64):
+            self.command("set_on", value=relay)
+        before = self.outputs(64)
+        self.assertEqual(before.count("1"), 5)
+        for restart in (self.restart, self.crash):
+            restart()
+            state = self.sim()
+            self.assertEqual((state["outputs"], state["switched"]), (before, 0))  # without so much as a blink
+            self.assertEqual(self.status()["relays"], before)
+        self.command("set_off", value=1)
+        self.assertEqual(self.outputs(64), "0" + before[1:])
+
+    def test_relays_stay_as_they_are_through_an_update(self):
+        self.boot_configured()
+        self.command("set_on", value=3)
+        self.assertEqual(self.outputs(), "00100000")
+        self.assertEqual(self.ota(self.firmware())[0], 0)
+        state = self.sim()
+        self.assertEqual((state["restarts"], state["outputs"][:8], state["switched"]), (1, "00100000", 0))
+
+    def test_restart_while_switching_carries_on(self):
         self.boot_configured(cmp=8)
         self.command("set_on", value="all")
-        self.outputs()
-        self.sim(button=1); time.sleep(0.2); self.sim(button=0)
-        self.wait(lambda: self.restarts() == 1)
+        time.sleep(1)
+        self.crash()
+        self.assertEqual(self.outputs(64), "1" * 64)
+        self.assertEqual(self.sim()["most_at_once"], 1)
+
+    def test_power_cut_leaves_every_relay_off(self):
+        self.boot_configured(cmp=8)
+        self.command("set_on", value="all")
+        self.outputs(64)
+        self.power_off()
+        self.boot()
         self.assertEqual(self.sim()["outputs"], "0" * 64)
+        self.assertEqual(self.status()["restarts"], 0)
+
+    def test_relays_stay_off_if_the_device_keeps_crashing(self):
+        self.boot_configured()
+        self.command("set_on", value=1)
+        self.assertEqual(self.outputs(), "10000000")
+        for expected in ("10000000", "10000000", "00000000"):
+            self.crash()
+            self.assertEqual(self.outputs(), expected)
+        self.command("set_on", value=2)
+        self.assertEqual(self.outputs(), "01000000")  # can still be used
+        for _ in range(62):  # and is trusted again after running for a while
+            self.sim(skip=1000)
+            time.sleep(0.01)
+        time.sleep(1.2)
+        self.crash()
+        self.assertEqual(self.outputs(), "01000000")
+
+    def test_relay_8_still_switches_itself_off_after_a_restart(self):
+        self.boot_configured()
+        self.command("set_on", value=8)
+        self.outputs()
+        self.sim(skip=200000)
+        time.sleep(1.2)
+        self.restart()
+        self.assertEqual(self.outputs()[7], "1")
+        self.sim(skip=90000)
+        self.assertEqual(self.outputs()[7], "1")
+        self.sim(skip=12000)
+        self.assertEqual(self.outputs()[7], "0")
+
+    def test_status_explains_restarts(self):
+        self.boot_configured()
+        status = self.status()
+        self.assertEqual((status["restarts"], status["crashes"], status["restart_reason"]), (0, 0, "Power On"))
+        self.assertNotIn("last_crash", status)
+        self.assertTrue(status["storage_ok"])
+        self.crash()
+        self.restart()
+        status = self.status()
+        self.assertEqual((status["restarts"], status["crashes"], status["restart_reason"]), (2, 1, "Software/System restart"))
+        self.assertEqual(status["last_crash"], "reason 2, exception 28 at 0x40201234")
+        self.wait(lambda: self.status()["uptime"] >= 1)
+
+    # -- Wi-Fi
+
+    def test_home_wifi_is_retried_less_and_less_often(self):
+        self.boot_configured(wnm="Router", wnp="password2")
+        self.assertEqual(self.sim()["sta"], "Router")
+        for _ in range(120):  # an hour without the router
+            self.sim(skip=30000)
+            time.sleep(0.01)
+        state = self.sim()
+        self.assertLess(state["attempts"], 20)
+        self.assertLessEqual(abs(state["attempts"] - state["given_up"]), 1)
+        self.sim(router=1)
+        for _ in range(12):
+            self.sim(skip=30000)
+            time.sleep(0.01)
+        self.assertTrue(self.status()["wifi"])
+
+    def test_without_home_wifi_nothing_is_tried(self):
+        self.boot_configured()
+        self.sim(skip=600000)
+        time.sleep(0.1)
+        self.assertEqual(self.sim()["attempts"], 0)
+
+    # -- timers
 
     def test_relay_8_switches_itself_off_however_it_was_switched_on(self):
         self.boot_configured()
@@ -188,7 +341,7 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.command("set_datetime", year=2027, month=3, day=5, hour=7, minute=4, second=9), (200, "true"))
         self.wait(lambda: self.status()["time_valid"])
         self.assertEqual(self.command("get_device_time", type="date"), (200, "2027/3/5-7:4"))
-        self.assertEqual(self.command("get_device_time", type="unix"), (200, "1804230249"))
+        self.assertAlmostEqual(int(self.command("get_device_time", type="unix")[1]), 1804230249, delta=3)
         for bad in ({"month": 13}, {"day": 31, "month": 2}, {"hour": 24}, {"minute": "x"}, {"year": ""}):
             args = {"year": 2027, "month": 3, "day": 5, "hour": 7, "minute": 4, **bad}
             self.assertEqual(self.command("set_datetime", **args)[0], 400, bad)
@@ -220,9 +373,10 @@ class DeviceTest(unittest.TestCase):
 
     def test_schedule_runs_once_per_minute(self):
         self.boot_configured()
-        self.clock("06:59:59")
+        self.clock("06:59:30")
         self.add(700, "1")
         self.clock("07:00:01")
+        self.assertEqual(self.outputs(), "10000000")
         self.command("set_off", value="1")
         self.clock("07:00:40")
         self.clock("07:01:00")
@@ -251,8 +405,25 @@ class DeviceTest(unittest.TestCase):
         self.boot_configured()
         self.clock("06:00:00")
         self.add(700, "1")
-        self.sim(clock="2000-01-01 07:00:00")
+        self.clock("2000-01-01 07:00:00")
         self.assertEqual(self.outputs(), "00000000")
+        self.pass_time(10)
+        self.assertFalse(self.status()["time_valid"])
+
+    def test_bad_clock_readings_do_not_run_schedules(self):
+        self.boot_configured()
+        self.clock("06:00:00")
+        for i in range(3):
+            self.add(1900000000 + i, "1", tp=1)  # in 2030
+        self.add(700, "x1")
+        for bad in ("2067-03-05 06:00:00", "2027-03-05 07:00:00", "2031-01-01 07:00:00", "2099-12-31 23:59:59"):
+            self.sim(bad_clock=bad)
+            self.pass_time(6)
+            self.assertEqual((len(self.schedules()), self.outputs()), (4, "00000000"), bad)
+            self.assertTrue(self.status()["time_valid"])
+            self.assertRegex(self.command("get_device_time", type="date")[1], "^2027/3/5-6:")
+        self.clock("07:00:00")  # still works
+        self.assertEqual(self.outputs(), "01000000")
 
     def test_schedule_list_update_and_delete(self):
         self.boot_configured()
@@ -291,8 +462,7 @@ class DeviceTest(unittest.TestCase):
     def test_schedules_survive_a_restart(self):
         self.boot_configured()
         self.add(700, "101")
-        self.sim(button=1); time.sleep(0.2); self.sim(button=0)
-        self.wait(lambda: self.restarts() == 1)
+        self.restart()
         self.assertEqual(self.schedules()[0]["rl"], "101")
 
     def write_file(self, name, content):
@@ -348,6 +518,56 @@ class DeviceTest(unittest.TestCase):
         self.boot_configured()
         self.assertEqual([s["rt"] for s in self.schedules()], [700])
 
+    def damage(self, name, start, data):
+        path = os.path.join(self.dir, name)
+        with open(path, "rb") as f:
+            content = bytearray(f.read())
+        content[start:start + len(data)] = data
+        self.write_file(name, bytes(content))
+
+    def files(self):
+        return sorted(n for n in os.listdir(self.dir) if n.startswith("_db"))
+
+    def test_schedules_are_rescued_from_a_damaged_file(self):
+        self.boot_configured()
+        for rt in (100, 200, 300, 400):
+            self.add(rt, "1" * 64)
+        self.db("deleteOneRecord", id=2)
+        self.wait(lambda: len(self.schedules()) == 3)
+        self.power_off()
+        self.damage("_db_schedules.db", 0, b"\xff" * 96)               # the header
+        self.damage("_db_schedules.db", 96 + 2 * 75 + 20, b"\xff" * 4)  # and the third record
+        self.boot()
+        self.assertEqual([s["rt"] for s in self.schedules()], [100, 400])
+        self.assertEqual(self.files(), ["_db_schedules.db"])
+        self.add(500, "1")
+        self.power_off()
+        with open(os.path.join(self.dir, "_db_schedules.db"), "r+b") as f:
+            f.truncate(96 + 75 + 10)
+        self.boot()
+        self.assertEqual([s["rt"] for s in self.schedules()], [100])
+
+    def test_rescue_interrupted_by_a_power_cut(self):
+        self.boot_configured()
+        self.add(100, "1")
+        self.power_off()
+        os.rename(os.path.join(self.dir, "_db_schedules.db"), os.path.join(self.dir, "_db_schedules.bad"))
+        self.boot()
+        self.assertEqual([s["rt"] for s in self.schedules()], [100])
+        self.assertEqual(self.files(), ["_db_schedules.db"])
+
+    def test_deleted_schedules_do_not_come_back_when_rescuing(self):
+        self.boot_configured()
+        for rt in (100, 200):
+            self.add(rt, "1")
+        self.assertEqual(self.db("deleteAll"), (200, "true"))
+        self.wait(lambda: self.schedules() == [])
+        self.add(300, "1")
+        self.power_off()
+        self.damage("_db_schedules.db", 0, b"\xff" * 96)
+        self.boot()
+        self.assertEqual([s["rt"] for s in self.schedules()], [300])
+
     def test_unusable_schedule_file_does_not_stop_startup(self):
         os.mkdir(os.path.join(self.dir, "_db_schedules.new"))  # cannot be opened as a file
         self.boot_configured()
@@ -355,6 +575,7 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.outputs(), "10000000")
         self.assertEqual(self.db("selectAll")[0], 503)
         self.assertEqual(self.db("deleteAll")[0], 503)
+        self.assertFalse(self.status()["storage_ok"])
 
     def test_many_requests_at_once(self):
         self.boot_configured()
@@ -373,7 +594,7 @@ class DeviceTest(unittest.TestCase):
                         self.db("deleteOneRecord", id=1)
                     else:
                         self.command("set_on", value=1 + i % 8)
-                        self.sim(clock="2027-03-05 07:%02d:00" % (i % 2))
+                        self.sim(clock="2027-03-05 07:00:00" if i % 10 == 0 else "", skip=1000)
                 except Exception as e:
                     failures.append(repr(e))
 
@@ -406,7 +627,7 @@ class DeviceTest(unittest.TestCase):
 
         threads = [threading.Thread(target=reader) for _ in range(4)]
         for t in threads: t.start()
-        self.sim(clock="2027-03-05 07:00:00")
+        self.clock("07:00:00")
         time.sleep(1)
         stop.set()
         for t in threads: t.join()
@@ -514,6 +735,84 @@ class DeviceTest(unittest.TestCase):
             self.assertEqual(self.request("/config"), (200, "0"), config)
             self.assertEqual(self.sim()["ap"], "GoldAtlas_123456")
             self.power_off()
+
+    def test_damaged_settings_are_restored_from_the_backup(self):
+        path = os.path.join(self.dir, "_system_config.txt")
+        self.boot()
+        self.assertEqual(self.configure(**{**SETUP, "cmp": "2", "wnm": "Router", "wnp": "password2"}), (200, "true"))
+        self.wait(lambda: self.restarts() == 1)
+        for content in (None, "", "{", "null", '{"anm":"x"}'):
+            self.power_off()
+            if content is None:
+                os.remove(path)
+            else:
+                self.write_config(content)
+            self.boot()
+            state = self.sim()
+            self.assertEqual((state["ap"], state["ap_password"], state["sta"]), ("Home", "password1", "Router"), content)
+            self.assertEqual(self.request("/command?action=get_status")[0], 401)
+            self.assertEqual(self.status()["count"], 16)
+            with open(path) as f:
+                self.assertEqual(json.load(f)["anm"], "Home")  # repaired
+
+    def test_settings_saved_by_older_firmware_are_backed_up(self):
+        self.boot_configured()
+        self.power_off()
+        os.remove(os.path.join(self.dir, "_system_config.txt"))
+        self.boot()
+        self.assertEqual(self.sim()["ap"], "Home")
+
+    def test_settings_file_wins_over_an_older_backup(self):
+        self.boot_configured()
+        self.power_off()
+        self.boot_configured(anm="Newer")
+        self.assertEqual(self.sim()["ap"], "Newer")
+        self.power_off()
+        os.remove(os.path.join(self.dir, "_system_config.txt"))
+        self.boot()
+        self.assertEqual(self.sim()["ap"], "Newer")
+
+    def test_damaged_backup_is_ignored(self):
+        self.boot_configured()
+        self.power_off()
+        self.damage("eeprom", 10, b"x")
+        os.remove(os.path.join(self.dir, "_system_config.txt"))
+        self.boot()
+        self.assertEqual(self.request("/config"), (200, "0"))
+
+    def test_file_system_that_fails_is_not_erased(self):
+        self.boot_configured()
+        self.add(700, "1")
+        self.power_off()
+        self.write_file("unmountable", b"")
+        self.boot()
+        self.assertEqual(self.sim()["ap"], "Home")  # thanks to the backup
+        self.assertFalse(self.status()["storage_ok"])
+        self.assertEqual(self.command("set_on", value=1), (200, "true"))
+        self.assertEqual(self.outputs(), "10000000")
+        self.assertEqual(self.db("selectAll")[0], 503)
+        self.power_off()
+        os.remove(os.path.join(self.dir, "unmountable"))  # it was only temporary
+        self.boot()
+        self.assertEqual([s["rt"] for s in self.schedules()], [700])
+
+    def test_new_device_formats_its_file_system(self):
+        self.write_file("unmountable", b"")
+        self.boot()
+        self.assertEqual(self.configure(**SETUP), (200, "true"))
+        self.wait(lambda: self.restarts() == 1)
+        self.assertTrue(self.status()["storage_ok"])
+
+    def test_factory_reset_repairs_the_file_system(self):
+        self.boot_configured()
+        self.power_off()
+        self.write_file("unmountable", b"")
+        self.boot()
+        self.factory_reset()
+        self.assertEqual(self.request("/config"), (200, "0"))
+        self.assertEqual(self.configure(**SETUP), (200, "true"))
+        self.wait(lambda: self.restarts() == 2)
+        self.assertTrue(self.status()["storage_ok"])
 
     def test_power_loss_while_saving(self):
         self.write_config(SETUP)
@@ -683,21 +982,59 @@ class DeviceTest(unittest.TestCase):
         self.assertIn("Cannot reach a device", output)
         self.boot()
 
+    # -- large requests
+
+    def test_large_requests_are_refused(self):
+        self.boot_configured()
+        big = {"action": "set_on", "value": "1", "key": KEY, "x": "y" * 500000}
+        for path in ("/command", "/db", "/configsave", "/update", "/nothing"):
+            self.assertEqual(self.request(path, big, "POST")[0], 413, path)
+        self.assertEqual(self.outputs(), "00000000")
+        self.assertEqual(self.request("/command", {**big, "x": "y" * 3000}, "POST"), (200, "true"))
+
     # -- button
 
-    def test_short_press_restarts_and_keeps_settings(self):
+    def factory_reset(self):
+        before = self.restarts()
+        self.press(11)
+        self.press(2)
+        self.wait(lambda: self.restarts() == before + 1)
+
+    def test_pressing_restarts_and_keeps_settings(self):
         self.boot_configured()
-        self.sim(button=1); time.sleep(0.2); self.sim(button=0)
-        self.wait(lambda: self.restarts() == 1)
+        self.restart()
         self.assertEqual(self.request("/config"), (200, "1"))
 
-    def test_long_press_erases_settings_and_schedules(self):
+    def test_brief_presses_are_ignored(self):
+        self.boot_configured()
+        self.command("set_on", value=1)
+        for _ in range(5):
+            self.sim(button=1); time.sleep(0.2); self.sim(button=0); time.sleep(0.1)
+        self.assertEqual((self.restarts(), self.outputs()), (0, "10000000"))
+
+    def test_pressing_twice_erases_settings_and_schedules(self):
         self.boot_configured()
         self.add(700, "1")
-        self.sim(button=1); time.sleep(0.2); self.sim(skip=10500); self.sim(button=0)
-        self.wait(lambda: self.restarts() == 1)
+        self.command("set_on", value=1)
+        self.outputs()
+        self.factory_reset()
         self.assertEqual(self.request("/config"), (200, "0"))
         self.assertEqual(self.request("/db?action=countRecords"), (200, "0"))
+        self.assertEqual(self.outputs(), "00000000")
+        self.power_off()
+        self.boot()
+        self.assertEqual(self.request("/config"), (200, "0"))  # not even from the backup
+
+    def test_stuck_button_erases_nothing(self):
+        self.boot_configured()
+        self.add(700, "1")
+        for seconds in (11, 45, 300):
+            self.press(seconds)
+            self.sim(skip=11000)  # no second press in time
+            time.sleep(0.1)
+        self.assertEqual((self.restarts(), self.request("/config")), (0, (200, "1")))
+        self.restart()
+        self.assertEqual((self.request("/config"), len(self.schedules())), ((200, "1"), 1))
 
 
 if __name__ == "__main__":

@@ -116,10 +116,167 @@ inline bool isForeignWebPage(const char *url, const char *host) {
   return !isLocal;
 }
 
-// Debounced push button. Reports an action when a press it has seen is released.
+inline uint32_t checksum(const void *data, size_t size) {  // CRC-32
+  uint32_t crc = 0xFFFFFFFF;
+  for (const uint8_t *p = (const uint8_t *)data; size > 0; size--, p++) {
+    crc ^= *p;
+    for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (crc & 1 ? 0xEDB88320 : 0);
+  }
+  return ~crc;
+}
+
+// The record checksum of EDB 2.0, for rescuing schedules from a damaged file.
+inline uint16_t recordChecksum(const void *data, size_t size) {
+  uint16_t crc = 0xFFFF;
+  for (const uint8_t *p = (const uint8_t *)data; size > 0; size--, p++) {
+    crc ^= (uint16_t)(*p << 8);
+    for (int bit = 0; bit < 8; bit++) crc = (uint16_t)((crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0));
+  }
+  return crc;
+}
+
+// Relays are switched one at a time, to spread the load on the power supply.
+// Returns the next one to switch, those going off first, or -1.
+inline int nextRelayToSwitch(const bool *wanted, const bool *shown) {
+  int next = -1;
+  for (int i = MAX_RELAYS - 1; i >= 0; i--)
+    if (wanted[i] != shown[i] && (next < 0 || !wanted[i] || wanted[next])) next = i;
+  return next;
+}
+
+// What the device remembers across restarts, but not power cuts, so that the
+// relays stay as they are when it restarts.
+struct RestartState {
+  uint32_t magic;
+  uint32_t wanted[2], shown[2];  // relays, as bits
+  uint32_t autoOffLeft;          // ms until the auto-off relay switches off, or 0
+  uint32_t restarts, crashes;    // since power on
+  uint32_t recentCrashes;        // not yet followed by a minute without one
+  uint32_t crashReason, crashCause, crashAddress;  // of the last crash
+  uint32_t check;
+};
+
+constexpr uint32_t RESTART_MAGIC = 0x53573031;  // change along with the struct
+constexpr uint32_t MAX_RECENT_CRASHES = 3;
+
+inline void seal(RestartState &s) {
+  s.magic = RESTART_MAGIC;
+  s.check = checksum(&s, offsetof(RestartState, check));
+}
+
+inline bool isIntact(const RestartState &s) {
+  return s.magic == RESTART_MAGIC && s.check == checksum(&s, offsetof(RestartState, check));
+}
+
+// Reset reasons, as reported by the ESP8266.
+constexpr uint32_t RESET_HARDWARE_WATCHDOG = 1, RESET_SOFTWARE_WATCHDOG = 3, RESET_RESTART = 4;
+
+// Updates the state for a start with the given cause. Returns whether to put the
+// relays back as they were: not after a power cut, and not if the device keeps
+// crashing, as switching them might be the reason.
+inline bool resume(RestartState &s, uint32_t reason, uint32_t cause, uint32_t address) {
+  bool crashed = reason >= RESET_HARDWARE_WATCHDOG && reason <= RESET_SOFTWARE_WATCHDOG;
+  if (!isIntact(s) || !(crashed || reason == RESET_RESTART)) {
+    s = RestartState{};
+    return false;
+  }
+  s.restarts++;
+  if (crashed) {
+    s.crashes++;
+    s.recentCrashes++;
+    s.crashReason = reason;
+    s.crashCause = cause;
+    s.crashAddress = address;
+  }
+  return s.recentCrashes < MAX_RECENT_CRASHES;
+}
+
+// Decides whether to believe the clock chip. Electrical noise can garble a
+// reading, so only believes one that agrees with the two before it.
+class ClockFilter {
+ public:
+  // `epoch` is ignored unless the reading is `plausible`.
+  bool add(bool plausible, uint32_t epoch, uint32_t now) {
+    if (!plausible) {
+      matches = 0;
+      return false;
+    }
+    uint32_t elapsed = (now - anchorTime) / 1000;
+    int64_t error = (int64_t)epoch - anchorEpoch - elapsed;
+    int64_t tolerance = 2 + elapsed / 1000;
+    if (matches > 0 && error >= -tolerance && error <= tolerance) {
+      if (matches < NEEDED) matches++;
+      if (elapsed > 3600 && isTrusted()) setAnchor(epoch, now);
+    } else {
+      matches = 1;
+      setAnchor(epoch, now);
+    }
+    return isTrusted();
+  }
+
+  // The clock has just been set to this.
+  void trust(uint32_t epoch, uint32_t now) {
+    matches = NEEDED;
+    setAnchor(epoch, now);
+  }
+
+ private:
+  static constexpr int NEEDED = 3;
+  bool isTrusted() const { return matches >= NEEDED; }
+  void setAnchor(uint32_t epoch, uint32_t now) {
+    anchorEpoch = epoch;
+    anchorTime = now;
+  }
+  int matches = 0;
+  uint32_t anchorEpoch = 0, anchorTime = 0;
+};
+
+// Decides when to try joining the home Wi-Fi. Each attempt disturbs the device's
+// own Wi-Fi, which shares the radio, so failed ones are followed by longer pauses.
+class WifiRetry {
+ public:
+  enum Action { NONE, CONNECT, GIVE_UP };
+
+  Action update(bool connected, bool accessPointInUse, uint32_t now) {
+    if (connected) {
+      state = CONNECTED;
+      failures = 0;
+      return NONE;
+    }
+    if (state == TRYING) {
+      if (now - since < ATTEMPT_MS) return NONE;
+      state = WAITING;
+      since = now;
+      if (failures < MAX_FAILURES) failures++;
+      return GIVE_UP;
+    }
+    if (state == WAITING && now - since < pause(accessPointInUse)) return NONE;
+    state = TRYING;
+    since = now;
+    return CONNECT;
+  }
+
+  static constexpr uint32_t ATTEMPT_MS = 20000;
+  static constexpr uint32_t LONGEST_PAUSE_MS = 300000;
+
+ private:
+  static constexpr int MAX_FAILURES = 5;
+  uint32_t pause(bool accessPointInUse) const {
+    static const uint32_t pauses[] = {0, 10000, 30000, 60000, 120000, LONGEST_PAUSE_MS};
+    return accessPointInUse && failures > 0 ? LONGEST_PAUSE_MS : pauses[failures];
+  }
+  enum { IDLE, TRYING, WAITING, CONNECTED } state = IDLE;
+  int failures = 0;
+  uint32_t since = 0;
+};
+
+// The push button, debounced.
+//   Pressed for 1 to 10 seconds: restart.
+//   Pressed for 10 to 30 seconds, then again for 1 to 10 seconds: erase.
+// Anything else is taken for noise, or a stuck or wet button.
 class Button {
  public:
-  enum Action { NONE, SHORT_PRESS, LONG_PRESS };
+  enum Action { NONE, RESTART, ERASE };
 
   Action update(bool down, uint32_t now) {
     if (!started) {
@@ -132,22 +289,42 @@ class Button {
       raw = down;
       changedAt = now;
     }
-    if (raw == stable || now - changedAt < DEBOUNCE_MS) return NONE;
-    stable = raw;
-    if (stable) {
+    if (raw != stable && now - changedAt >= DEBOUNCE_MS) {
+      stable = raw;
+      if (!stable) return release(now);
       pressSeen = true;
       pressedAt = now;
-      return NONE;
     }
-    if (!pressSeen) return NONE;
-    pressSeen = false;
-    return now - pressedAt >= LONG_PRESS_MS ? LONG_PRESS : SHORT_PRESS;
+    if (armed && !stable && now - armedAt >= CONFIRM_MS) armed = false;
+    return NONE;
+  }
+
+  // Whether letting go, or pressing again, leads towards erasing.
+  bool isErasing(uint32_t now) const {
+    return armed || (stable && pressSeen && isLong(now - pressedAt));
   }
 
   static constexpr uint32_t DEBOUNCE_MS = 50;
+  static constexpr uint32_t PRESS_MS = 1000;
   static constexpr uint32_t LONG_PRESS_MS = 10000;
+  static constexpr uint32_t STUCK_MS = 30000;
+  static constexpr uint32_t CONFIRM_MS = 10000;
 
  private:
-  bool started = false, raw = false, stable = false, pressSeen = false;
-  uint32_t changedAt = 0, pressedAt = 0;
+  static bool isLong(uint32_t held) { return held >= LONG_PRESS_MS && held < STUCK_MS; }
+
+  Action release(uint32_t now) {
+    if (!pressSeen) return NONE;
+    pressSeen = false;
+    uint32_t held = now - pressedAt;
+    if (held >= PRESS_MS && held < LONG_PRESS_MS) return armed ? ERASE : RESTART;
+    if (held >= LONG_PRESS_MS) {
+      armed = isLong(held);
+      armedAt = now;
+    }
+    return NONE;
+  }
+
+  bool started = false, raw = false, stable = false, pressSeen = false, armed = false;
+  uint32_t changedAt = 0, pressedAt = 0, armedAt = 0;
 };

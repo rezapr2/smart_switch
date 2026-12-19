@@ -33,10 +33,22 @@ class File {
   std::shared_ptr<FILE> f_;
 };
 
+struct SPIFFSConfig {
+  bool autoFormat;
+  explicit SPIFFSConfig(bool a) : autoFormat(a) {}
+};
+
 namespace fs {
 class FS {
  public:
-  bool begin() { return true; }
+  bool autoFormat = true;
+  void setConfig(const SPIFFSConfig &c) { autoFormat = c.autoFormat; }
+  // A file called "unmountable" makes mounting fail until formatted.
+  bool begin() { return access(real("unmountable").c_str(), F_OK) != 0 || (autoFormat && format()); }
+  bool format() {
+    std::string d = getenv("SIM_DIR");
+    return system(("rm -rf '" + d + "'/_* '" + d + "/unmountable'").c_str()) == 0;
+  }
   // SPIFFS has no directories, so neither does the stand-in.
   std::string real(const char *p) {
     std::string s = p;

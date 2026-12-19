@@ -1,0 +1,261 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Smart Switch</string>
+
+    <!-- Tabs -->
+    <string name="tab_home">Home</string>
+    <string name="tab_schedules">Schedules</string>
+    <string name="tab_switches">Switches</string>
+    <string name="tab_settings">Settings</string>
+
+    <!-- Common -->
+    <string name="back">Back</string>
+    <string name="close">Close</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="delete">Delete</string>
+    <string name="delete_confirm">Tap again to delete</string>
+    <string name="remove">Remove</string>
+    <string name="clear">Clear</string>
+    <string name="name">Name</string>
+    <string name="loading">Loading…</string>
+    <string name="try_again">Try again</string>
+    <string name="connecting">Connecting…</string>
+    <string name="offline">Offline</string>
+    <string name="search">Search</string>
+    <string name="search_again">Search again</string>
+    <string name="hidden">Hidden from home</string>
+    <string name="not_set">Not set</string>
+    <string name="all">All</string>
+    <string name="time">Time</string>
+    <string name="date">Date</string>
+
+    <string name="relay_state_on">On</string>
+    <string name="relay_state_off">Off</string>
+    <string name="relay_state_keep">—</string>
+
+    <string name="duration_seconds">%d s</string>
+    <string name="duration_minutes">%d min</string>
+    <string name="duration_hours">%d h</string>
+    <string name="duration_hours_minutes">%1$d h %2$d min</string>
+    <plurals name="uptime_days">
+        <item quantity="one">%1$d day %2$d h</item>
+        <item quantity="other">%1$d days %2$d h</item>
+    </plurals>
+    <string name="uptime_hours">%1$d h %2$d min</string>
+
+    <string name="switch_default_name">Switch %d</string>
+    <string name="relay_number">Relay %d</string>
+    <string name="relay_on_controller">Relay %1$d on %2$s</string>
+
+    <!-- Home -->
+    <string name="hi_name">Hi, %s</string>
+    <string name="hi_there">Hi there</string>
+    <string name="good_morning">Good morning</string>
+    <string name="good_afternoon">Good afternoon</string>
+    <string name="good_evening">Good evening</string>
+    <string name="good_night">Good night</string>
+    <!-- "Your Smart" / "Home" (bold) / " Overview" -->
+    <string name="overview_title_1">Your Smart</string>
+    <string name="overview_title_2">Home</string>
+    <string name="overview_title_3">" Overview"</string>
+    <!-- "Whole " / "Home" (bold) -->
+    <string name="whole_home_1">"Whole "</string>
+    <string name="whole_home_2">Home</string>
+    <string name="search_switches">Search switches</string>
+    <string name="no_search_results">No switch has that name.</string>
+    <string name="no_switches_in_room">No switches here yet. Put some in this room from the Switches tab.</string>
+    <string name="no_switches_yet">No switches here yet</string>
+    <plurals name="all_off">
+        <item quantity="one">Its switch is off</item>
+        <item quantity="other">All %d switches off</item>
+    </plurals>
+    <plurals name="some_on">
+        <item quantity="one">%1$d of %2$d switch on</item>
+        <item quantity="other">%1$d of %2$d switches on</item>
+    </plurals>
+    <string name="scenes">Scenes</string>
+    <string name="new_scene_short">New</string>
+    <string name="your_switches">Your switches</string>
+    <string name="cant_reach">Can’t reach %s</string>
+    <string name="cant_reach_detail">Is your phone on the same Wi-Fi? Trying again…</string>
+    <string name="off_in">Off in %s</string>
+    <string name="welcome_title">Let’s connect your switches</string>
+    <string name="welcome_body">Add your Smart Switch controller: the app finds it on your Wi-Fi, or you can type its address.</string>
+    <string name="voice_control">Voice control</string>
+
+    <!-- Scenes -->
+    <string name="scene">Scene</string>
+    <string name="scene_morning">Morning</string>
+    <string name="scene_night">Night mood</string>
+    <string name="scene_relax">Relax</string>
+    <string name="scene_focus">Focus</string>
+    <string name="new_scene">New scene</string>
+    <string name="edit_scene">Edit scene</string>
+    <string name="show_with">Show with</string>
+    <string name="every_room">Every room</string>
+    <string name="use_current">Use what’s on now</string>
+    <string name="try_it">Try it</string>
+    <string name="delete_scene_question">Delete “%s”?</string>
+    <string name="no_scenes">A scene switches several switches at once, with one tap or by voice.</string>
+    <plurals name="switch_count">
+        <item quantity="one">%d switch</item>
+        <item quantity="other">%d switches</item>
+    </plurals>
+
+    <!-- Voice -->
+    <string name="listening">Listening…</string>
+    <string name="voice_prompt">Say a command</string>
+    <string name="voice_example">“Turn on the kitchen light”</string>
+    <string name="voice_sorry">Sorry</string>
+    <string name="voice_which_one">Which one?</string>
+    <string name="voice_not_heard">I didn’t catch that. Tap the button and try again.</string>
+    <string name="voice_no_action">Say “on” or “off” in “%s”.</string>
+    <string name="voice_no_target">No switch, room or scene matches “%s”.</string>
+    <string name="voice_permission">Voice control needs the microphone. You can allow it in the app’s settings.</string>
+    <string name="voice_network">Speech recognition needs the internet on this phone.</string>
+    <string name="voice_failed">Speech recognition didn’t work. Try again.</string>
+    <string name="voice_unavailable">This phone has no speech recognition.</string>
+    <string name="speak">Speak</string>
+    <string name="stop_listening">Stop listening</string>
+    <string name="turn_on">Turn on</string>
+    <string name="turn_off">Turn off</string>
+    <string name="everything">Everything</string>
+
+    <!-- Switch -->
+    <string name="edit_switch">Edit switch</string>
+    <string name="room">Room</string>
+    <string name="no_room">No room</string>
+    <string name="add_room">Add room</string>
+    <string name="new_room">New room</string>
+    <string name="rename_room">Room</string>
+    <string name="icon">Icon</string>
+    <string name="show_on_home">Show on home</string>
+    <string name="show_on_home_detail">Hidden switches still work in schedules.</string>
+    <string name="timer_keep_on_for">Keep on for</string>
+    <string name="timer_left">until it turns off</string>
+    <string name="timer_start">Keep on for %s</string>
+    <string name="timer_running">Off-timer running</string>
+    <string name="timer_cancel">Cancel off-timer</string>
+    <string name="timer_needs_clock">Set the controller’s clock first</string>
+    <string name="auto_off_note">This relay switches itself off 5 minutes after it’s switched on.</string>
+    <string name="schedule">Schedule</string>
+    <string name="every_day">Every day</string>
+    <string name="turn_on_at">Turn on at</string>
+    <string name="turn_off_at">Turn off at</string>
+    <string name="schedules_failed">Couldn’t load schedules</string>
+    <plurals name="other_schedules">
+        <item quantity="one">Also in %d other schedule</item>
+        <item quantity="other">Also in %d other schedules</item>
+    </plurals>
+
+    <!-- Schedules -->
+    <string name="schedules_intro">Kept and run by the controller, even when your phone is off.</string>
+    <string name="new_schedule">New schedule</string>
+    <string name="edit_schedule">Edit schedule</string>
+    <string name="schedule_count">%1$d of %2$d</string>
+    <string name="no_schedules">No schedules yet. Tap to add one.</string>
+    <string name="once">Once</string>
+    <string name="on_a_date">On a date</string>
+    <string name="runs_every_day">Every day at this time</string>
+    <string name="runs_once">Once, the next time the clock shows this time</string>
+    <string name="runs_on_date">Once, on %s</string>
+    <string name="date_in_past">That time has already passed.</string>
+    <string name="switches">Switches</string>
+    <string name="all_on">All on</string>
+    <string name="all_off">All off</string>
+    <string name="delete_schedule_question">Delete this schedule?</string>
+    <string name="clock_not_set_warning">The controller’s clock isn’t set, so schedules won’t run.</string>
+    <string name="set_clock_from_phone">Set its clock from this phone</string>
+    <string name="no_relays_known">The relays appear once the controller has been reached.</string>
+
+    <!-- Switches tab -->
+    <string name="rooms_and_switches">Rooms &amp; switches</string>
+    <string name="rooms_and_switches_intro">Name your switches and put them in rooms.</string>
+    <string name="rooms">Rooms</string>
+
+    <!-- Settings -->
+    <string name="your_name">Your name</string>
+    <string name="controllers">Controllers</string>
+    <string name="no_controllers">No controller added yet.</string>
+    <string name="add_controller">Add controller</string>
+    <string name="edit_controller">Edit controller</string>
+    <string name="online_at">Online at %s</string>
+    <string name="home_wifi">Home Wi-Fi</string>
+    <string name="home_wifi_connected">Connected, %s</string>
+    <string name="home_wifi_not_connected">Not connected</string>
+    <string name="relays">Relays</string>
+    <string name="clock">Clock</string>
+    <string name="clock_not_set">Not set</string>
+    <string name="clock_in_sync">correct</string>
+    <string name="clock_ahead">%d min fast</string>
+    <string name="clock_behind">%d min slow</string>
+    <string name="running_for">Running for</string>
+    <string name="memory">Free memory</string>
+    <string name="memory_free">%d KB</string>
+    <string name="storage">Storage</string>
+    <string name="storage_problem">Schedules can’t be saved</string>
+    <string name="crashes">Crashes since power-up</string>
+    <string name="sync_clock">Set clock</string>
+    <string name="setup_page">Setup page</string>
+    <string name="about">About</string>
+    <string name="app_version">Version</string>
+    <string name="licences">Open-source licences</string>
+    <string name="font_credit">Plus Jakarta Sans, SIL Open Font License 1.1</string>
+    <string name="security_note">Controllers are reached over plain HTTP on your local network, as the firmware has no encryption. Don’t make them reachable from the internet.</string>
+
+    <!-- Add controller -->
+    <string name="default_controller_name">Home</string>
+    <string name="default_controller_name_n">Controller %d</string>
+    <string name="find_on_wifi">Find on this Wi-Fi</string>
+    <string name="find_on_wifi_detail">Looks for controllers on the network your phone is connected to.</string>
+    <plurals name="scan_progress">
+        <item quantity="one">Checked %1$d of %2$d address</item>
+        <item quantity="other">Checked %1$d of %2$d addresses</item>
+    </plurals>
+    <string name="scan_none">None found. Is the phone on the same Wi-Fi as the controller?</string>
+    <string name="found_needs_password">Asks for an access password</string>
+    <string name="found_no_password">No access password</string>
+    <string name="found_not_set_up">Not set up yet</string>
+    <string name="address">Address</string>
+    <string name="address_help">The controller’s IP address on your Wi-Fi, or %s on its own Wi-Fi</string>
+    <string name="access_password">Access password</string>
+    <string name="access_password_help">Chosen when the controller was set up. Leave empty if it has none.</string>
+    <string name="show_password">Show password</string>
+    <string name="hide_password">Hide password</string>
+    <string name="connect_and_save">Connect and save</string>
+    <string name="save_anyway">Save anyway</string>
+    <string name="not_set_up_help">Not set up yet? Join its GoldAtlas_… Wi-Fi network, open %s in a browser, and follow the steps.</string>
+    <string name="remove_controller">Remove controller</string>
+    <string name="remove_controller_question">Remove %s?</string>
+    <string name="remove_controller_detail">Its switch names and rooms are removed from this phone. The controller keeps running its schedules.</string>
+
+    <!-- Messages and errors -->
+    <string name="message_clock_set">Clock set</string>
+    <string name="message_clock_not_set">The controller’s clock isn’t set yet</string>
+    <string name="error_unreachable">Can’t reach the controller. Check that your phone is on the same Wi-Fi.</string>
+    <string name="error_wrong_password">Wrong access password.</string>
+    <string name="error_busy">The controller is busy. Try again in a moment.</string>
+    <string name="error_too_many_schedules">The controller can’t keep any more schedules.</string>
+    <string name="error_not_found">That schedule is gone.</string>
+    <string name="error_refused">The controller refused that.</string>
+
+    <!-- Icons -->
+    <string name="icon_light">Light</string>
+    <string name="icon_ceiling_light">Ceiling light</string>
+    <string name="icon_lamp">Lamp</string>
+    <string name="icon_fan">Fan</string>
+    <string name="icon_air_conditioner">Air conditioner</string>
+    <string name="icon_heater">Heater</string>
+    <string name="icon_tv">TV</string>
+    <string name="icon_outlet">Socket</string>
+    <string name="icon_water_heater">Water heater</string>
+    <string name="icon_pump">Pump</string>
+    <string name="icon_garden">Garden</string>
+    <string name="icon_garage">Garage</string>
+    <string name="icon_door">Door</string>
+    <string name="icon_speaker">Speaker</string>
+    <string name="icon_kitchen">Kitchen</string>
+    <string name="icon_window">Window</string>
+</resources>

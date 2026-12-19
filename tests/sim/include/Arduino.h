@@ -47,10 +47,26 @@ struct SerialStub {
 };
 extern SerialStub Serial;
 
+struct rst_info { uint32_t reason, exccause, epc1; };
 struct EspStub {
   [[noreturn]] void restart();
   uint32_t getFreeHeap() { return 40000; }
   uint32_t getChipId() { return 123456; }
+  // Memory that outlasts restarts, but not power cuts.
+  bool rtcUserMemoryRead(uint32_t at, uint32_t *out, size_t size) {
+    if (at * 4 < 128 || at * 4 + size > 512) abort();
+    memcpy(out, rtcMemory + at * 4, size);
+    return true;
+  }
+  bool rtcUserMemoryWrite(uint32_t at, uint32_t *data, size_t size) {
+    if (at * 4 < 128 || at * 4 + size > 512) abort();
+    memcpy(rtcMemory + at * 4, data, size);
+    return true;
+  }
+  uint8_t rtcMemory[512];
+  rst_info reset = {};
+  rst_info *getResetInfoPtr() { return &reset; }
+  String getResetReason() { return String(reset.reason == 0 ? "Power On" : reset.reason == 4 ? "Software/System restart" : "Exception"); }
   bool flashRead(uint32_t, uint32_t *out, size_t) {  // only used for the build id
     *out = (uint32_t)strtoul(getenv("SIM_BUILD") ?: "1", 0, 10);
     return true;

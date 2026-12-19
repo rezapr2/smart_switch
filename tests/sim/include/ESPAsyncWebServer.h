@@ -33,6 +33,8 @@ class AsyncWebServerRequest {
   }
   const String &host() const { return header("host"); }
   const String &url() const { return address; }
+  size_t contentLength() const { return atol(header("Content-Length").c_str()); }
+  const String &contentType() const { return header("Content-Type"); }
   int method() const { return verb; }
   void onDisconnect(std::function<void()> f) { disconnected = f; }
   void send(int c, const char *t, const String &b) { code = c; type = t; body = b.c_str(); sends++; }
@@ -51,8 +53,16 @@ typedef std::function<void(AsyncWebServerRequest *)> Handler;
 
 typedef std::function<void(AsyncWebServerRequest *, uint8_t *, size_t, size_t, size_t)> BodyHandler;
 
+struct AsyncWebHandler {
+  virtual ~AsyncWebHandler() {}
+  virtual bool canHandle(AsyncWebServerRequest *) const = 0;
+  virtual void handleRequest(AsyncWebServerRequest *) = 0;
+};
+
 class AsyncWebServer {
  public:
+  std::vector<AsyncWebHandler *> handlers;
+  void addHandler(AsyncWebHandler *h) { handlers.push_back(h); }
   struct Route { std::string path; int methods; Handler handler; BodyHandler body; };
   std::vector<Route> routes;
   Handler notFound;

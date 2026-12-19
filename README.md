@@ -9,6 +9,7 @@ Firmware for the Gold Atlas smart home controller: an ESP8266 that switches up t
 | `web/` | Setup page served by the device: a React app, in Persian |
 | `scripts/` | Used by PlatformIO: building the setup page, updating over Wi-Fi |
 | `tests/` | Tests that run the firmware on a computer, against simulated hardware |
+| `android/` | Android app to control the switches: see [Android app](#android-app) |
 
 ## Build and flash
 
@@ -33,7 +34,7 @@ pio run -e ota -t upload --upload-port ADDRESS          # black boards: -e ota_b
 
 `ADDRESS` is the device's IP address: `192.168.2.1` on its own Wi-Fi, or the one your
 router gave it (`ip` in `get_status`). It asks for the device's access password, unless
-`SMART_SWITCH_KEY` is set to it. The device restarts, so its relays switch off.
+`SMART_SWITCH_KEY` is set to it. The device restarts; its relays stay as they are.
 
 Before the first time, on each device:
 
@@ -68,8 +69,37 @@ Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 2. Choose the device's own Wi-Fi name and password, the home Wi-Fi (optional), the
    total number of relay modules, and an access password.
 
-**Button:** a short press restarts the device. Holding it for 10 seconds and letting
-go erases all settings and schedules.
+**Button:**
+
+- Restart: hold for 1 to 10 seconds.
+- Erase all settings and schedules: hold for 10 seconds until the light blinks fast, let
+  go, then within 10 seconds hold again for 2 seconds.
+
+Shorter presses, and a button stuck for 30 seconds or more, do nothing.
+
+## Restarts and faults
+
+- **Relays** stay as they are when the device restarts, crashes or is updated. After a
+  power cut, or three crashes within a minute of starting, they are off. They are switched
+  one at a time, 60 ms apart.
+- **Settings** are kept in two places, and repaired from the other if one is damaged.
+  **Schedules** are rescued from a damaged file as far as possible. The device never
+  erases its storage by itself; erasing with the button also repairs it.
+- **Home Wi-Fi** that cannot be reached is tried less and less often, at least every
+  5 minutes, as trying disturbs the device's own Wi-Fi.
+- **The clock** needs three readings that agree before schedules run.
+
+`get_status` tells what has been going on:
+
+| Field | Meaning |
+|---|---|
+| `uptime` | Seconds since the last restart |
+| `restart_reason` | Cause of the last restart |
+| `restarts`, `crashes` | How many since the last power cut |
+| `last_crash` | Details, if there was one |
+| `heap`, `heap_low` | Free memory in bytes, now and at its lowest |
+| `storage_ok` | `false` if schedules cannot be read or saved |
+| `time_valid` | `false` if the clock is not set, or not working |
 
 ## API
 
@@ -78,7 +108,7 @@ parameter. Without it the reply is `401`. Devices set up without an access passw
 or with older firmware, need none.
 
 Parameters go in the query string or a form body. Commands reply `true`; errors reply
-with a 4xx or 5xx status. `503` means busy: try again.
+with a 4xx or 5xx status. `503` means busy: try again. Requests are limited to 4 KB.
 
 ### `/command`
 
@@ -123,6 +153,23 @@ schedule may be given the same `id`.
 | `POST /update` | Takes signed firmware as the request body: see `scripts/ota.py` |
 | `POST /configsave` | Saves the setup page. Once set up, needs the access password |
 
+## Android app
+
+`android/` is an app for phones on the same Wi-Fi as the controllers. It switches relays, runs scenes, takes voice
+commands, sets off-timers and schedules (kept by the controller), and sets the controller's clock. Switch names, rooms
+and scenes are kept on the phone; access passwords stay out of its backups.
+
+Needs Android Studio, or a JDK 17+ and the Android SDK:
+
+```sh
+cd android
+./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest lint
+```
+
+To try it in the emulator against a simulated device, run `tests/run.sh serve` and add a controller at `10.0.2.2:8080`.
+Release builds are signed with `android/keystore.properties` if it exists (see `android/app/build.gradle.kts`).
+
 ## Tests
 
 ```sh
@@ -134,4 +181,3 @@ tests/run.sh
 - Traffic, including the access password, is unencrypted HTTP: do not expose the device
   to the internet.
 - There is no remote access, so updating needs to be on the same network.
-- Relays are off after a restart.

@@ -1,6 +1,7 @@
 // Gold Atlas smart home relay controller (ESP8266). See README.md.
 
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <FS.h>
 #include <Wire.h>
@@ -14,6 +15,7 @@
 #include <ESPAsyncWebServer.h>
 #include <Sodaq_DS3231.h>
 
+#include <functional>
 #include <memory>
 
 #include "logic.h"
@@ -47,10 +49,14 @@ const int SW_Pin = 3;                      // button to ground (shared with seri
 const int AUTO_OFF_RELAY = 8;  // this relay switches itself off...
 const uint32_t AUTO_OFF_MS = 5UL * 60UL * 1000UL;  // ...after this long
 
+const uint32_t RELAY_STEP_MS = 60;  // between switching one relay and the next
+const size_t MAX_REQUEST = 4096;    // bytes, other than for updates
+
 const unsigned long MAX_SCHEDULES = 113;
 const unsigned long TABLE_SIZE = EDB_HEADER_SPAN + MAX_SCHEDULES * (sizeof(ScenarioEvent) + 3);
 const char *const DB_FILE = "/db/schedules.db";
 const char *const DB_TEMP_FILE = "/db/schedules.new";
+const char *const DAMAGED_DB_FILE = "/db/schedules.bad";
 const char *const OLD_DB_FILE = "/db/scenario.db";  // from before EDB 2.0
 const char *const CONFIG_FILE = "/system/config.txt";
 const char *const CONFIG_TEMP_FILE = "/system/config.new";
@@ -84,15 +90,20 @@ fs::FS &storage = SPIFFS;
 AsyncWebServer server(80);
 Config config = {};
 bool configured = false;
+bool storageReady = false;
 
-bool relays[MAX_RELAYS] = {};
+bool relays[MAX_RELAYS] = {};       // as they should be
+bool relaysShown[MAX_RELAYS] = {};  // as they are: follows `relays` one at a time
 int relayCount = RELAYS_PER_MODULE;
-volatile bool relaysChanged = false;
+RestartState restartState;
+uint32_t uptime = 0;  // seconds
+uint32_t lowestHeap = UINT32_MAX;
 volatile bool autoOffArmed = false;
 volatile uint32_t autoOffStart = 0;
 
-DateTime clockNow;
+DateTime clockNow;  // the last believable reading
 bool clockValid = false;
+ClockFilter clockFilter;
 bool setClockPending = false;
 DateTime setClockTo;
 
@@ -101,6 +112,7 @@ Config configToSave;
 uint32_t saveConfigAt = 0;
 
 Button button;
+WifiRetry wifiRetry;
 
 // ---- Schedule storage -------------------------------------------------------
 
@@ -151,14 +163,10 @@ void deleteSchedule(unsigned long id) {
   scheduleExists[id] = false;
 }
 
-bool openDatabaseFile() {
-  dbFile = storage.open(DB_FILE, "r+");
-  if (!dbFile) return false;
+bool useDatabaseFile() {
   if (dbFile.size() < TABLE_SIZE || db.open(0) != EDB_OK ||
-      db.recSize() != sizeof(ScenarioEvent) || db.limit() != MAX_SCHEDULES) {
-    dbFile.close();
+      db.recSize() != sizeof(ScenarioEvent) || db.limit() != MAX_SCHEDULES)
     return false;
-  }
   for (unsigned long id = 1; id <= MAX_SCHEDULES; id++) scheduleExists[id] = db.isLive(id);
   return true;
 }
@@ -199,20 +207,73 @@ bool importOldSchedules() {
   return ok;
 }
 
-// Never fatal: without a database the device still works, just without schedules.
-void openDatabase() {
-  if (storage.exists(DB_FILE)) {
-    dbReady = openDatabaseFile();
-    if (dbReady) return;
-    LOG("Schedule database is damaged, recreating it\n");
-    storage.remove(DB_FILE);
+// Copies whatever can still be read from a damaged database file.
+bool rescueSchedules(const char *path) {
+  struct __attribute__((packed)) {
+    uint8_t status;
+    ScenarioEvent event;
+    uint16_t check;
+  } slot;
+  static_assert(sizeof(slot) == sizeof(ScenarioEvent) + 3, "must match EDB's layout");
+  File file = storage.open(path, "r");
+  if (!file) return false;
+  bool ok = true;
+  for (unsigned long i = 0; i < MAX_SCHEDULES && ok; i++) {
+    if (!file.seek(EDB_HEADER_SPAN + i * sizeof(slot), SeekSet)) break;
+    if (file.read((uint8_t *)&slot, sizeof(slot)) != sizeof(slot)) break;
+    if (slot.status != EDB_SLOT_LIVE) continue;
+    if (recordChecksum(&slot, offsetof(decltype(slot), check)) != slot.check) continue;
+    ScenarioEvent event = slot.event;
+    ok = addSchedule(event);
   }
-  // Takes its real name once complete, so that losing power midway starts over.
-  bool created = createDatabaseFile(DB_TEMP_FILE) && importOldSchedules();
+  file.close();
+  return ok;
+}
+
+// Puts a new database in place, which takes its real name once complete, so that
+// losing power midway starts over.
+bool replaceDatabase(const std::function<bool()> &fill) {
+  memset(scheduleExists, 0, sizeof(scheduleExists));
+  bool ok = createDatabaseFile(DB_TEMP_FILE) && fill();
   if (dbFile) dbFile.close();
-  dbReady = created && storage.rename(DB_TEMP_FILE, DB_FILE) && openDatabaseFile();
-  if (dbReady) storage.remove(OLD_DB_FILE);
-  else LOG("Could not create the schedule database\n");
+  if (!ok) return false;
+  if (storage.exists(DB_FILE)) {
+    storage.remove(DAMAGED_DB_FILE);
+    storage.rename(DB_FILE, DAMAGED_DB_FILE);
+  }
+  if (!storage.rename(DB_TEMP_FILE, DB_FILE)) return false;
+  storage.remove(DAMAGED_DB_FILE);
+  storage.remove(OLD_DB_FILE);
+  return true;
+}
+
+// Returns false if there can be no schedules: the device still works without.
+// Nothing is erased unless it has been copied first.
+bool openDatabase() {
+  if (storage.exists(DB_FILE)) {
+    dbFile = storage.open(DB_FILE, "r+");
+    if (!dbFile) return false;
+    if (useDatabaseFile()) return true;
+    LOG("The schedules are damaged, rescuing them\n");
+    dbFile.close();
+  }
+  bool replaced = replaceDatabase([]() {
+    if (storage.exists(DB_FILE)) return rescueSchedules(DB_FILE);
+    if (storage.exists(DAMAGED_DB_FILE)) return rescueSchedules(DAMAGED_DB_FILE);  // interrupted
+    return importOldSchedules();
+  });
+  if (!replaced) return false;
+  dbFile = storage.open(DB_FILE, "r+");
+  return dbFile && useDatabaseFile();
+}
+
+// Starts a new file, as EDB only marks the records of a cleared one as unused: they
+// would come back if the file were damaged and rescued.
+void clearSchedules() {
+  dbFile.close();
+  storage.remove(DB_FILE);
+  storage.remove(DAMAGED_DB_FILE);
+  dbReady = openDatabase();
 }
 
 void applyScheduleChanges() {
@@ -224,10 +285,7 @@ void applyScheduleChanges() {
         case SCHEDULE_ADD: addSchedule(change.event); break;
         case SCHEDULE_UPDATE: db.updateRec(change.id, EDB_REC change.event); break;
         case SCHEDULE_DELETE: deleteSchedule(change.id); break;
-        case SCHEDULE_CLEAR:
-          db.clear();
-          memset(scheduleExists, 0, sizeof(scheduleExists));
-          break;
+        case SCHEDULE_CLEAR: clearSchedules(); break;
       }
     }
     // Handlers may have queued more at the end during the flash access.
@@ -271,36 +329,90 @@ void setRelay(int index, bool on) {
     autoOffArmed = on;
     autoOffStart = millis();
   }
-  relaysChanged = true;
 }
+
+// In words, after the 128 bytes that the bootloader uses for updates.
+const uint32_t RESTART_STATE_ADDRESS = 32;
 
 // Always shifts out every possible module, so none is left with stale outputs.
 void writeRelays() {
   digitalWrite(RCLK_Pin, LOW);
   for (int i = MAX_RELAYS - 1; i >= 0; i--) {
     digitalWrite(SRCLK_Pin, LOW);
-    digitalWrite(SER_Pin, relays[i] ? HIGH : LOW);
+    digitalWrite(SER_Pin, relaysShown[i] ? HIGH : LOW);
     delayMicroseconds(1);
     digitalWrite(SRCLK_Pin, HIGH);
     delayMicroseconds(1);
   }
   digitalWrite(RCLK_Pin, HIGH);
+  digitalWrite(SER_Pin, HIGH);  // on black boards this pin must be high for a restart to succeed
+}
+
+void saveRestartState() {
+  memset(restartState.wanted, 0, sizeof(restartState.wanted));
+  memset(restartState.shown, 0, sizeof(restartState.shown));
+  for (int i = 0; i < MAX_RELAYS; i++) {
+    restartState.wanted[i / 32] |= (uint32_t)relays[i] << i % 32;
+    restartState.shown[i / 32] |= (uint32_t)relaysShown[i] << i % 32;
+  }
+  uint32_t elapsed = millis() - autoOffStart;
+  restartState.autoOffLeft = autoOffArmed && elapsed < AUTO_OFF_MS ? AUTO_OFF_MS - elapsed : 0;
+  seal(restartState);
+  ESP.rtcUserMemoryWrite(RESTART_STATE_ADDRESS, (uint32_t *)&restartState, sizeof(restartState));
+}
+
+// The shift registers hold their outputs while the device restarts, so writing the
+// same again goes unnoticed.
+void resumeRelays() {
+  ESP.rtcUserMemoryRead(RESTART_STATE_ADDRESS, (uint32_t *)&restartState, sizeof(restartState));
+  const rst_info *reset = ESP.getResetInfoPtr();
+  if (resume(restartState, reset->reason, reset->exccause, reset->epc1)) {
+    for (int i = 0; i < MAX_RELAYS; i++) {
+      relays[i] = restartState.wanted[i / 32] >> i % 32 & 1;
+      relaysShown[i] = restartState.shown[i / 32] >> i % 32 & 1;
+    }
+    if (relays[AUTO_OFF_RELAY - 1]) {
+      autoOffArmed = true;
+      autoOffStart = millis() - (AUTO_OFF_MS - restartState.autoOffLeft);
+    }
+  }
+  writeRelays();
+  saveRestartState();
 }
 
 void updateRelays() {
-  if (autoOffArmed && millis() - autoOffStart >= AUTO_OFF_MS) setRelay(AUTO_OFF_RELAY - 1, false);
-  if (relaysChanged) {
-    relaysChanged = false;
-    writeRelays();
+  static uint32_t lastStep = 0, lastWrite = 0;
+  uint32_t now = millis();
+  if (autoOffArmed && now - autoOffStart >= AUTO_OFF_MS) setRelay(AUTO_OFF_RELAY - 1, false);
+
+  int next = now - lastStep >= RELAY_STEP_MS ? nextRelayToSwitch(relays, relaysShown) : -1;
+  if (next >= 0) {
+    relaysShown[next] = relays[next];
+    lastStep = now;
+  } else if (now - lastWrite < 1000) {
+    return;
   }
+  // Also rewritten every second, in case electrical noise has changed an output.
+  writeRelays();
+  saveRestartState();
+  lastWrite = now;
 }
 
 // ---- Clock ------------------------------------------------------------------
 
 void readClock() {
-  clockNow = rtc.now();
-  clockValid = isValidDateTime(clockNow.year(), clockNow.month(), clockNow.date(),
-                               clockNow.hour(), clockNow.minute(), clockNow.second());
+  static uint32_t lastBelieved = 0;
+  DateTime reading = rtc.now();
+  bool plausible = isValidDateTime(reading.year(), reading.month(), reading.date(), reading.hour(),
+                                   reading.minute(), reading.second());
+  if (!plausible) Wire.status();  // frees the bus if the chip is stuck halfway through a reply
+  if (clockFilter.add(plausible, plausible ? reading.getEpoch() : 0, millis())) {
+    clockNow = reading;
+    clockValid = true;
+    lastBelieved = millis();
+  } else if (millis() - lastBelieved > 10000) {
+    clockValid = false;
+  }
 }
 
 void updateClock() {
@@ -308,6 +420,7 @@ void updateClock() {
   if (setClockPending) {
     setClockPending = false;
     rtc.setDateTime(setClockTo);
+    clockFilter.trust(setClockTo.getEpoch(), millis());
   } else if (millis() - lastRead < 1000) {
     return;
   }
@@ -371,10 +484,69 @@ bool writeConfigFile(const Config &c) {
   return storage.rename(CONFIG_TEMP_FILE, CONFIG_FILE);
 }
 
+// A second copy of the settings, outside the file system in case that is damaged.
+struct ConfigBackup {
+  uint32_t magic;
+  Config config;
+  uint32_t check;
+};
+const uint32_t BACKUP_MAGIC = 0x53430000 + sizeof(Config);
+
+bool readConfigBackup(Config &c) {
+  ConfigBackup backup;
+  EEPROM.begin(sizeof(backup));
+  EEPROM.get(0, backup);
+  EEPROM.end();
+  if (backup.magic != BACKUP_MAGIC || backup.check != checksum(&backup.config, sizeof(Config))) return false;
+  c = backup.config;
+  return true;
+}
+
+bool writeConfigBackup(const ConfigBackup &backup) {
+  StorageLock lock;
+  EEPROM.begin(sizeof(backup));
+  EEPROM.put(0, backup);
+  return EEPROM.end();
+}
+
+bool writeConfigBackup(const Config &c) {
+  return writeConfigBackup(ConfigBackup{BACKUP_MAGIC, c, checksum(&c, sizeof(c))});
+}
+
+// Formats the file system only on a device that has nothing to lose.
+bool mountStorage(bool mayFormat) {
+  storage.setConfig(SPIFFSConfig(false));  // by default, begin() formats after any failure
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (storage.begin()) return true;
+    delay(100);
+  }
+  return mayFormat && storage.format() && storage.begin();
+}
+
+void loadConfig() {
+  Config backup;
+  bool hasBackup = readConfigBackup(backup);
+  storageReady = mountStorage(!hasBackup);
+  if (!storageReady) LOG("Could not mount the file system\n");
+
+  if (storageReady && (readConfigFile(CONFIG_FILE) || readConfigFile(CONFIG_TEMP_FILE))) {
+    configured = true;
+    if (!hasBackup || memcmp(&backup, &config, sizeof(config)) != 0) writeConfigBackup(config);
+  } else if (hasBackup) {
+    LOG("Using the backup of the settings\n");
+    configured = true;
+    config = backup;
+    if (storageReady) writeConfigFile(config);
+  }
+  if (configured) relayCount = config.cmp * RELAYS_PER_MODULE;
+}
+
 void saveConfigIfRequested() {
   if (!saveConfigPending || millis() - saveConfigAt < 1500) return;  // let the reply go out
   saveConfigPending = false;
-  if (!writeConfigFile(configToSave)) {
+  bool saved = !storageReady || writeConfigFile(configToSave);
+  if (saved) saved = writeConfigBackup(configToSave) || storageReady;
+  if (!saved) {
     LOG("Could not save the configuration\n");
     return;
   }
@@ -384,20 +556,24 @@ void saveConfigIfRequested() {
 
 void factoryReset() {
   LOG("Factory reset\n");
+  writeConfigBackup(ConfigBackup{});
   StorageLock lock;
   if (dbFile) dbFile.close();
-  storage.remove(CONFIG_FILE);
-  storage.remove(CONFIG_TEMP_FILE);
-  storage.remove(DB_FILE);
-  storage.remove(DB_TEMP_FILE);
-  storage.remove(OLD_DB_FILE);
+  if (storageReady) {
+    for (const char *file : {CONFIG_FILE, CONFIG_TEMP_FILE, DB_FILE, DB_TEMP_FILE, DAMAGED_DB_FILE, OLD_DB_FILE})
+      storage.remove(file);
+  } else {
+    storage.format();
+  }
+  memset(relays, 0, sizeof(relays));
+  saveRestartState();
   ESP.restart();
 }
 
 void checkButton() {
   switch (button.update(digitalRead(SW_Pin) == LOW, millis())) {
-    case Button::SHORT_PRESS: ESP.restart(); break;
-    case Button::LONG_PRESS: factoryReset(); break;
+    case Button::RESTART: ESP.restart(); break;
+    case Button::ERASE: factoryReset(); break;
     case Button::NONE: break;
   }
 }
@@ -503,6 +679,18 @@ void sendStatus(AsyncWebServerRequest *request) {
   doc["wifi"] = WiFi.status() == WL_CONNECTED;
   doc["ip"] = WiFi.localIP().toString();
   doc["heap"] = ESP.getFreeHeap();
+  doc["heap_low"] = lowestHeap;
+  doc["uptime"] = uptime;
+  doc["restart_reason"] = ESP.getResetReason();
+  doc["restarts"] = restartState.restarts;
+  doc["crashes"] = restartState.crashes;
+  if (restartState.crashes) {
+    char crash[48];
+    snprintf(crash, sizeof(crash), "reason %lu, exception %lu at 0x%08lx", (unsigned long)restartState.crashReason,
+             (unsigned long)restartState.crashCause, (unsigned long)restartState.crashAddress);
+    doc["last_crash"] = crash;
+  }
+  doc["storage_ok"] = storageReady && dbReady;
   String json;
   serializeJson(doc, json);
   request->send(200, "application/json", json);
@@ -766,7 +954,20 @@ void handleOther(AsyncWebServerRequest *request) {
   reply(request, 404, "404: Not found");
 }
 
+// Refuses large requests without storing them: they could use up the memory.
+class LargeRequestHandler : public AsyncWebHandler {
+ public:
+  bool canHandle(AsyncWebServerRequest *request) const override {
+    bool isUpdate = request->url() == "/update" && request->contentType() == "application/octet-stream";
+    return request->contentLength() > MAX_REQUEST && !isUpdate;
+  }
+  void handleRequest(AsyncWebServerRequest *request) override {
+    reply(request, 413, "413: Request too large");
+  }
+};
+
 void startServer() {
+  server.addHandler(new LargeRequestHandler());  // first, to see every request
   server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "application/json", configured ? "1" : "0");
   });
@@ -797,18 +998,38 @@ void startWifi() {
   }
   LOG("Access point %s at %s\n", started ? "started" : "FAILED", WiFi.softAPIP().toString().c_str());
   if (joinHomeWifi) {
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(config.wnm, config.wnp);  // connects in the background
+    WiFi.setAutoReconnect(false);  // see updateWifi()
   }
 }
 
-void blinkAtStartup() {
-  static uint8_t toggles = 0;
+void updateWifi() {
+  if (!configured || !config.wnm[0]) return;
+  bool connected = WiFi.status() == WL_CONNECTED;
+  switch (wifiRetry.update(connected, WiFi.softAPgetStationNum() > 0, millis())) {
+    case WifiRetry::CONNECT: WiFi.begin(config.wnm, config.wnp); break;  // in the background
+    case WifiRetry::GIVE_UP: WiFi.disconnect(false, false); break;       // stops it from searching
+    case WifiRetry::NONE: break;
+  }
+}
+
+void updateStatistics() {
   static uint32_t last = 0;
-  if (toggles >= 10 || millis() - last < 400) return;
-  last = millis();
-  toggles++;
-  digitalWrite(LED_Pin, toggles < 10 && toggles % 2 == 0 ? LOW : HIGH);
+  lowestHeap = std::min(lowestHeap, (uint32_t)ESP.getFreeHeap());
+  if (millis() - last < 1000) return;
+  last += 1000;
+  if (++uptime == 60) restartState.recentCrashes = 0;
+}
+
+void updateLed() {
+  static bool started = false;
+  bool on = false;
+  if (button.isErasing(millis())) {
+    on = millis() / 100 % 2;
+  } else if (!started) {
+    on = millis() / 400 % 2 == 0;
+    started = millis() > 4000;
+  }
+  digitalWrite(LED_Pin, on ? LOW : HIGH);
 }
 
 void setup() {
@@ -816,24 +1037,23 @@ void setup() {
   pinMode(SER_Pin, OUTPUT);
   pinMode(RCLK_Pin, OUTPUT);
   pinMode(SRCLK_Pin, OUTPUT);
-  writeRelays();  // everything off, before anything slow
+  resumeRelays();  // before anything slow
 
   Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);  // RX is the button pin
   pinMode(LED_Pin, OUTPUT);
   digitalWrite(LED_Pin, LOW);
   pinMode(SW_Pin, INPUT_PULLUP);
 
-  if (storage.begin()) {
-    configured = readConfigFile(CONFIG_FILE) || readConfigFile(CONFIG_TEMP_FILE);
-    openDatabase();
-  } else {
-    LOG("Could not mount the file system\n");
-  }
-  if (configured) relayCount = config.cmp * RELAYS_PER_MODULE;
+  loadConfig();
+  for (int i = relayCount; i < MAX_RELAYS; i++) relays[i] = false;
+  dbReady = storageReady && openDatabase();
+  if (!dbReady) LOG("Could not open the schedules\n");
   LOG("\n%s, %d relays, %lu schedules\n", configured ? "Configured" : "Not configured", relayCount,
       dbReady ? db.count() : 0UL);
 
   ESP.flashRead(BUILD_ID_ADDRESS, &buildId, sizeof(buildId));
+  Wire.begin();
+  Wire.status();  // frees the bus if the last restart interrupted a reply
   rtc.begin();
   readClock();
   startWifi();
@@ -848,6 +1068,8 @@ void loop() {
   updateRelays();
   saveConfigIfRequested();
   checkUpdate();
-  blinkAtStartup();
+  updateWifi();
+  updateStatistics();
+  updateLed();
   delay(2);
 }
