@@ -433,3 +433,7 @@ touch). Then: drop the module question from the setup page for the panel, verify
 After that flash, test a real Wi-Fi update by re-sending the same image (the CLI skips an
 identical build, so call `ota.sign` + `Device.request` directly), then use
 `pio run -e ota -t upload --upload-port 192.168.100.123` for every later change.
+
+**Verified after the USB flash:** the panel runs `a3096a63` (no `/diag`, `"modules": false`).
+Re-sending that image over Wi-Fi with the new key was accepted (202), installed, and the panel
+came back after ~15 s ("Software/System restart", no crashes). Wi-Fi updates work from here on.
