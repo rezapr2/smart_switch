@@ -214,6 +214,30 @@ inline int nextRelayToSwitch(const bool *wanted, const bool *shown) {
   return next;
 }
 
+// The green Rev 1.1 touch panel (the "standard" build): four relays and four touch
+// pads, each pad with a white and a blue LED, on two chained 74HC595s. Outputs are
+// numbered by their place in the chain: 0-7 are QA-QH of U9, which the ESP8266
+// feeds, and 8-15 those of U8. Traced on the board and checked by switching each
+// output (2026-12-22). Pads count 1-4 from the left (or top).
+constexpr int PANEL_RELAYS = 4;
+// U9 Q1-Q7 feed the ULN2003, mostly two to a relay; they must all be switched together.
+// Q0 is not connected.
+constexpr uint16_t PANEL_RELAY_OUTPUTS[PANEL_RELAYS] = {1 << 7, 1 << 5 | 1 << 6, 1 << 3 | 1 << 4,
+                                                        1 << 1 | 1 << 2};  // as bits
+constexpr uint8_t PANEL_WHITE_OUTPUTS[PANEL_RELAYS] = {8, 10, 12, 14};  // lit while the relay is off
+constexpr uint8_t PANEL_BLUE_OUTPUTS[PANEL_RELAYS] = {9, 11, 13, 15};   // lit while it is on
+
+// Sets `outputs` (MAX_RELAYS of them, in chain order) for the panel's relays to be as given.
+inline void panelOutputs(const bool *relays, bool *outputs) {
+  for (int i = 0; i < MAX_RELAYS; i++) outputs[i] = false;
+  for (int r = 0; r < PANEL_RELAYS; r++) {
+    for (int i = 0; i < 16; i++)
+      if (PANEL_RELAY_OUTPUTS[r] >> i & 1) outputs[i] = relays[r];
+    outputs[PANEL_WHITE_OUTPUTS[r]] = !relays[r];
+    outputs[PANEL_BLUE_OUTPUTS[r]] = relays[r];
+  }
+}
+
 // What the device remembers across restarts, but not power cuts, so that the
 // relays stay as they are when it restarts.
 struct RestartState {
@@ -381,4 +405,31 @@ class Button {
 
   bool started = false, raw = false, stable = false, pressSeen = false, armed = false;
   uint32_t changedAt = 0, pressedAt = 0, armedAt = 0;
+};
+
+// A touch pad, debounced. update() is true once for each touch, however long. A pad
+// already touched at start (or stuck, say by water) counts only once it is let go.
+class TouchPad {
+ public:
+  bool update(bool touched, uint32_t now) {
+    if (!started) {
+      started = true;
+      raw = stable = touched;
+      changedAt = now;
+      return false;
+    }
+    if (touched != raw) {
+      raw = touched;
+      changedAt = now;
+    }
+    if (raw == stable || now - changedAt < DEBOUNCE_MS) return false;
+    stable = raw;
+    return stable;
+  }
+
+  static constexpr uint32_t DEBOUNCE_MS = 30;
+
+ private:
+  bool started = false, raw = false, stable = false;
+  uint32_t changedAt = 0;
 };

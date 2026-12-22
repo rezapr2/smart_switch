@@ -1,7 +1,9 @@
 # Smart Switch
 
-Firmware for the Gold Atlas smart home controller: an ESP8266 that switches up to
-64 relays through 74HC595 shift registers, by command or on a schedule.
+Firmware for the Gold Atlas smart home controller: an ESP8266 that switches relays
+through 74HC595 shift registers, by command or on a schedule. The standard build is
+for the touch panel: 4 relays, and 4 touch pads that glow white while their relay is
+off and blue while it is on. Black boards take up to 64 relays, in modules of 8.
 
 | Path | Contents |
 |---|---|
@@ -21,7 +23,11 @@ pio run -t upload      # by cable; keeps the device's settings and schedules
 pio device monitor
 ```
 
-- **Black boards** use a different data pin: add `-e black`.
+- **The touch panel** (green, Rev 1.1) is the default, `-e standard`. Its first shift
+  register drives the relays, mostly with two outputs each; the second a white and a blue
+  LED for each pad (`panelOutputs` in `include/logic.h`). Touching a pad switches its relay
+  over; the touch chip's outputs are `TOUCH_PINS` in `src/main.cpp`.
+- **Black boards** use a different data pin and relay modules: add `-e black`.
 - `platformio.ini` assumes a 4 MB NodeMCU-style board. Change `board` and
   `board_build.ldscript` for another.
 - The setup page is part of the firmware. Schedules saved by older firmware are converted.
@@ -67,13 +73,15 @@ Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 
 1. Connect to the open Wi-Fi network `GoldAtlas_…` and open <http://192.168.2.1>.
 2. Choose the device's own Wi-Fi name and password, the home Wi-Fi (optional;
-   pick it from the list, or type the name of a hidden one), the total number of relay modules, and an access password.
+   pick it from the list, or type the name of a hidden one), the total number of relay modules
+   (the touch panel ignores it), and an access password.
 
 **Button:**
 
 - Restart: hold for 1 to 10 seconds.
 - Erase all settings and schedules: hold for 10 seconds until the light blinks fast, let
-  go, then within 10 seconds hold again for 2 seconds.
+  go, then within 10 seconds hold again for 2 seconds. The touch panel has no status light
+  (its pin reads pad 2): hold for 10 to 30 seconds, then the same.
 
 Shorter presses, and a button stuck for 30 seconds or more, do nothing.
 
@@ -134,7 +142,7 @@ The device clock is local wall-clock time, reported as a Unix time as if it were
 (for example `210` for Iran, `-300` for New York). It is saved so NTP can turn UTC into local
 time; NTP sync only works once a time zone is known.
 
-Relay 8 switches itself off 5 minutes after being switched on in any way.
+On boards with relay modules, relay 8 switches itself off 5 minutes after being switched on in any way.
 
 ### `/db`: schedules
 

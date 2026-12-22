@@ -156,6 +156,53 @@ static void testRelayOrder() {
   CHECK(nextRelayToSwitch(wanted, shown) == -1);
 }
 
+// Touches seen while polling every 10 ms for `time`.
+static int touches(TouchPad &pad, uint32_t &now, bool touched, uint32_t time) {
+  int seen = 0;
+  for (uint32_t end = now + time; now != end; now += 10) seen += pad.update(touched, now);
+  return seen;
+}
+
+static void testTouchPad(uint32_t now) {
+  TouchPad pad;
+  CHECK(touches(pad, now, true, 500) == 0);  // touched while starting
+  CHECK(touches(pad, now, false, 100) == 0);
+  CHECK(touches(pad, now, true, 5000) == 1);  // once, however long
+  CHECK(touches(pad, now, false, 100) == 0);
+  CHECK(touches(pad, now, true, 20) == 0);  // too short
+  CHECK(touches(pad, now, false, 100) == 0);
+  CHECK(touches(pad, now, true, 100) == 1);
+  CHECK(touches(pad, now, false, 20) == 0);  // a flicker is not a new touch
+  CHECK(touches(pad, now, true, 100) == 0);
+  CHECK(touches(pad, now, false, 100) == 0);
+
+  TouchPad other;
+  CHECK(touches(other, now, false, 100) == 0);
+  CHECK(touches(other, now, true, 100) == 1);
+}
+
+static std::string panel(const bool *relays) {
+  bool outputs[MAX_RELAYS];
+  panelOutputs(relays, outputs);
+  std::string text;
+  for (bool on : outputs) text += on ? '1' : '0';
+  return text;
+}
+
+// In chain order: U9 (unused, relay 4 twice, relay 3 twice, relay 2 twice, relay 1),
+// then white and blue for each pad.
+static void testPanelOutputs() {
+  const std::string unused(MAX_RELAYS - 16, '0');
+  bool relays[PANEL_RELAYS] = {};
+  CHECK(panel(relays) == "00000000" "10101010" + unused);
+  relays[1] = true;
+  CHECK(panel(relays) == "00000110" "10011010" + unused);
+  for (bool &on : relays) on = true;
+  CHECK(panel(relays) == "01111111" "01010101" + unused);
+  relays[0] = false;
+  CHECK(panel(relays) == "01111110" "10010101" + unused);
+}
+
 int main() {
   // Every minute of the day must have its own value: 1:11 and 11:01 used to collide.
   bool seen[2400] = {};
@@ -209,9 +256,11 @@ int main() {
   for (uint32_t now : {0u, 1000u, UINT32_MAX - 5000 + 1 - (UINT32_MAX - 4999) % 100}) {  // millis() wraps around
     testButton(now);
     testWifiRetry(now);
+    testTouchPad(now);
   }
   testRestartState();
   testRelayOrder();
+  testPanelOutputs();
 
   puts("logic tests passed");
 }

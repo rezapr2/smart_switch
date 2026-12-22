@@ -16,13 +16,17 @@ import unittest
 from urllib.parse import urlencode
 
 SIM = sys.argv.pop(1)
+PANEL_SIM = os.environ.get("SIM_PANEL")  # built as the touch panel, by run.sh
 OTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "ota.py")
 SIGNING_KEY = os.environ["SMART_SWITCH_SIGNING_KEY"]  # made for the tests by run.sh
 KEY = "secret-key-1"
 SETUP = {"anm": "Home", "anp": "password1", "cmp": "1", "acp": KEY}
 
 
-class DeviceTest(unittest.TestCase):
+class Device(unittest.TestCase):
+    """Runs a simulated device. Tests are in the classes below."""
+    program = SIM
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         with socket.socket() as s:
@@ -47,7 +51,7 @@ class DeviceTest(unittest.TestCase):
 
     def boot(self):
         env = dict(os.environ, SIM_DIR=self.dir, SIM_PORT=str(self.port))
-        self.process = subprocess.Popen([SIM], env=env, stderr=self.log)
+        self.process = subprocess.Popen([self.program], env=env, stderr=self.log)
         self.wait(lambda: True)
 
     def boot_configured(self, **changes):
@@ -158,6 +162,10 @@ class DeviceTest(unittest.TestCase):
 
     def restarts(self):
         return self.sim()["restarts"]
+
+
+class DeviceTest(Device):
+    """Relays in modules of 8, as on black boards."""
 
     # -- relays
 
@@ -1134,6 +1142,59 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual((self.restarts(), self.request("/config")), (0, (200, "1")))
         self.restart()
         self.assertEqual((self.request("/config"), len(self.schedules())), ((200, "1"), 1))
+
+
+@unittest.skipUnless(PANEL_SIM, "set SIM_PANEL to a simulator built with -DTOUCH_PANEL=1")
+class TouchPanelTest(Device):
+    """The standard build: 4 relays, and a white and a blue LED in each touch pad.
+    Outputs in chain order: unused, relay 4 twice, relay 3 twice, relay 2 twice, relay 1,
+    then white and blue for each pad."""
+    program = PANEL_SIM
+
+    def test_four_relays_whatever_the_module_setting(self):
+        self.boot_configured(cmp=4)  # 32 relays on other boards
+        self.assertEqual((self.status()["count"], self.status()["relays"]), (4, "0000"))
+        self.assertEqual(self.command("set_on", value="5")[0], 400)
+        self.assertEqual(self.outputs(64), "00000000" "10101010" + "0" * 48)  # every pad white
+
+    def test_pads_show_their_relays(self):
+        self.boot_configured()
+        self.command("set_on", value="2")
+        self.assertEqual(self.outputs(16), "00000110" "10011010")
+        self.command("set_on", value="all")
+        self.assertEqual(self.outputs(16), "01111111" "01010101")
+        self.command("set_off", value="1")
+        self.assertEqual(self.outputs(16), "01111110" "10010101")
+        self.assertEqual(self.status()["relays"], "0111")
+
+    def touch(self, pin, seconds=0.15):
+        """Touches the pad whose touch chip output is on `pin`."""
+        self.sim(pin=pin, level=0)
+        time.sleep(seconds)
+        self.sim(pin=pin, level=1)
+        time.sleep(0.1)
+
+    def test_touching_a_pad_switches_its_relay(self):
+        self.boot_configured()
+        self.touch(5)  # pad 1
+        self.assertEqual(self.outputs(16), "00000001" "01101010")
+        self.touch(4, seconds=1)  # pad 3, held: still one touch
+        self.assertEqual(self.outputs(16), "00011001" "01100110")
+        self.touch(5)
+        self.assertEqual(self.outputs(16), "00011000" "10100110")
+        self.assertEqual(self.status()["relays"], "0010")
+        self.touch(2)  # pad 2
+        self.touch(0)  # pad 4
+        self.assertEqual(self.outputs(16), "01111110" "10010101")
+        self.assertEqual(self.status()["relays"], "0111")
+
+    def test_pads_stay_as_they_are_through_a_restart(self):
+        self.boot_configured()
+        self.command("set_on", value="3")
+        before = self.outputs(64)
+        self.restart()
+        state = self.sim()
+        self.assertEqual((state["outputs"], state["switched"]), (before, 0))
 
 
 if __name__ == "__main__":

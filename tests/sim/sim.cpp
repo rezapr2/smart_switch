@@ -64,8 +64,11 @@ bool getLocalTime(struct tm *info, uint32_t) {
 }
 void delayMicroseconds(unsigned) {}
 void optimistic_yield(uint32_t) { simYield(); }
-void pinMode(int, int) {}
+void pinMode(int pin, int mode) {
+  if (mode == INPUT_PULLUP) pins[pin] = HIGH;  // until /__sim?pin= says otherwise
+}
 int digitalRead(int pin) { return pin == SW_Pin ? (buttonDown ? LOW : HIGH) : pins[pin]; }
+int analogRead(int) { return 0; }
 void digitalWrite(int pin, int value) {
   bool rising = value && !pins[pin];
   pins[pin] = value;
@@ -128,6 +131,7 @@ static bool crashRequested = false;
 static void control(AsyncWebServerRequest &r) {
   if (r.arg("skip").length()) skipped += atol(r.arg("skip").c_str());
   if (r.arg("button").length()) buttonDown = r.arg("button") == "1";
+  if (r.arg("pin").length()) pins[atoi(r.arg("pin").c_str()) % 20] = r.arg("level") == "1";  // an input
   if (r.arg("ntp").length() && parseUtc(r.arg("ntp").c_str(), ntpBase)) {
     ntpSet = true;
     ntpAt = millis();

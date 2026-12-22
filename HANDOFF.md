@@ -1,6 +1,6 @@
 # Handoff — relays/LEDs never respond to firmware
 
-Date: 2026-12-22. Nothing has been committed; the working tree holds all of this work.
+Date: 2026-12-22. All of this work is committed; the latest state is at the end of this file.
 
 > **Update (later the same day): the output stage is NOT dead and the device is reachable.**
 > The board came back online at `192.168.100.123` already running `c57904f9`. A
@@ -316,3 +316,80 @@ default is 1 = 8 relays; hardware has two 16-bit 595s, only U9 drives relays via
   `GET /diag?action=setcmp&value=1` with `X-Access-Key` (device saves and restarts); then
   use `/diag?action=shift&data=16&clock=13&latch=14` one-hot patterns to map bits 1–8 to
   the four relay toggles and bits 9–16 to the pad LEDs before removing `/diag`.
+
+### Relays and pad LEDs mapped, 4-relay/8-LED build (17:30–17:55)
+
+The user flashed `609b251d`: relays respond. Mapped the 16 outputs on the live device through
+the normal API (app switch *k* = chain output *k−1*, `cmp` was still 4), with the user watching:
+
+| Outputs (chain order) | Drives |
+|---|---|
+| 0 (U9 Q0) | nothing |
+| 7 (U9 Q7) | relay 1 (ULN IN1+IN2) |
+| 5, 6 (U9 Q5, Q6) | relay 2 (ULN IN3, IN4) |
+| 3, 4 (U9 Q3, Q4) | relay 3 (ULN IN5, IN6) |
+| 1, 2 (U9 Q1, Q2) | relay 4 (ULN IN7) |
+| 8, 10, 12, 14 (U8) | white LED of pads 1–4 (pads counted left to right / top to bottom) |
+| 9, 11, 13, 15 (U8) | blue LED of pads 1–4 |
+
+LEDs are active high. The user wants **white = relay off, blue = relay on**. The relay rows were
+traced on the PCB by the user (after the first guess, relays = outputs 4–7, was flashed as
+`7e93b47b`), then confirmed with `/diag?action=shift`: driving each relay's outputs with its pad
+blue clicked the traced relay, all four. All outputs of a relay are switched together (they may share
+a ULN input, so driving them differently would make them fight). An earlier answer that outputs 0–3
+never clicked was wrong.
+
+Code: `TOUCH_PANEL=1` (set by `[env:standard]` in `platformio.ini`, so also `ota`) makes the
+relay count a fixed 4 (`cmp` ignored) and `writeRelays()` shift `panelOutputs()` instead of the
+relay array; the LEDs follow `relaysShown`. Black builds and the simulator keep 8-relay modules.
+`/diag?action=release` no longer turns GPIO16 (now SER) into an input. Tests added
+(`testPanelOutputs`, `TouchPanelTest` against a second simulator built by `run.sh`) but **not run**:
+no host compiler here; `test_logic.cpp` only syntax-checked with the xtensa g++.
+
+| Env | Build ID | SHA-256 |
+|---|---|---|
+| `standard` | `7e93b47b` | `3c9c8caeb2d95b9624cc87948685bfc9d55f5d360361015d92cab87ac71c97ce` — flashed; relays on outputs 4–7, **wrong** |
+| `standard` | `f798a0c6` | `ce1ef6c8fb1113d72d2397259a101d2cf3631a63f18b6fd2e0d13a53e2fd6d2b` — traced relay outputs; **flashed and verified** (user: relay *k* clicks and pad *k* turns blue, others white) |
+| `black` | `e6704da9` | `0623fcd9e160cdada05e5c9ad7bc16330ac43f01a1d0fd0c24c4688c0115fd8b` |
+
+Open: black pins are 0/14/13 since this session's pin change, unverified (the original sketch
+had 0/12/14); touch pads still not read (TS04 outputs → probably among GPIO 0/4/5/12/15, find
+with `/diag?action=read` while touching); setup page still asks for relay modules; remove
+`/diag` once touch is done.
+
+### Touch pads (21:04–21:30)
+
+Found with `/diag?action=read` polled ~13×/s while the user touched pads, then confirmed live
+(a pad lit blue while its pin was active):
+
+| Pad | TS04 (traced by the user) | ESP pin | Seen |
+|---|---|---|---|
+| 1 | CS1 (pin 4) → OUT1 | GPIO5 | yes: low while touched (momentary, ~0.2–0.7 s per touch) |
+| 2 | CS4 (pin 9) → OUT4 | GPIO2 | could not be: GPIO2 was driven high as the status LED |
+| 3 | CS2 (pin 5) → OUT2 | GPIO4 | yes |
+| 4 | CS3 (pin 6) → OUT3 | GPIO0 | **never**: GPIO0 stayed high in 4 tests, last one 645 reads while pad 4 was held |
+
+The user's list paired pads with OUT pins row by row (pad 1 → OUT4 → GPIO2 …); read as
+CS*n* → OUT*n* inside the chip it matches the two pads measured, so that reading is used. Pad 4 is
+a hardware question: measure TS04 OUT3 and GPIO0 while holding pad 4 (OUT3 stays high → chip
+does not sense pad 4; OUT3 low but GPIO0 high → the link to GPIO0 is open).
+
+Code: `TouchPad` (`logic.h`, debounced, one toggle per touch, ignores a pad touched or stuck at
+start until released); `TOUCH_PINS = {5, 2, 4, 0}` and `checkTouchPads()` in `main.cpp`
+(standard build only). The panel has no status LED (`HAS_STATUS_LED = false`): GPIO2 is an input,
+so the boot blink and the fast "erase armed" blink are gone there. `/diag?action=read` now also reports GPIO1, 9, 10 and `"a0"`
+(`analogRead`); with `tx=1` it first makes GPIO1 an input (no log output until restart).
+Simulator: stubs gained `INPUT`, `A0`/`analogRead`, `String !=`/`[]` (the `/diag` code had broken
+its compile); `pinMode(INPUT_PULLUP)` sets a pin high; `/__sim?pin=N&level=0|1` sets an input.
+`main.cpp` against the sim headers passes `xtensa g++ -fsyntax-only` in both variants; the
+suite itself still not run (no host compiler).
+
+| Env | Build ID | SHA-256 |
+|---|---|---|
+| `standard` | `0d592e14` | `e569b17c1cf35b3fb2b2ab4c27db859e04aa72950ffce30e658ddc564dbffcd5` — pads 1 & 3 only; superseded, never flashed |
+| `standard` | `f3844ae4` | `205779562058608ed7fba313c9773e508468c0463f14c01eb3853e54bdb9e00c` — all 4 pads, no status LED; **flashed**: user reports pads 1–3 switch their relay and LED, pad 4 not (as expected) |
+| `black` | `e9215d5d` | `b2a88ef7bfe5269f48b83ede2cb51cd93395b41e9b792ab0d26390286d7de7d5` |
+
+Next: pad 4 waits on the hardware check above (no firmware change needed once GPIO0 goes low on
+touch). Then: remove `/diag`, drop the module question from the setup page for the panel,
+verify black-board pins, commit.

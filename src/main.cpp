@@ -39,18 +39,35 @@
 #define BOARD_NAME "standard"
 #endif
 
+// Set by the "standard" environment: the touch panel, with four relays and the
+// LEDs of its touch pads on the shift registers (see panelOutputs in logic.h).
+// Otherwise the relays come in modules of 8, as many as the settings say.
+#ifndef TOUCH_PANEL
+#define TOUCH_PANEL 0
+#endif
+
 // Measured on the Rev 1.1 board with a multimeter (2026-12-22):
 // U9 pin 14 (serial data) -> GPIO16, U9 pin 11 (shift clock) -> GPIO13,
 // U9 pin 12 (latch) -> GPIO14. The previous 13/12/14 assignment was wrong.
 const int SER_Pin = BLACK_BOARD ? 0 : 16;  // 74HC595 pin 14: serial data
 const int RCLK_Pin = 14;                   // 74HC595 pin 12: latch
 const int SRCLK_Pin = 13;                  // 74HC595 pin 11: shift clock
-const int LED_Pin = 2;                     // active low
+const int LED_Pin = 2;                     // active low, where there is a status light
 const int SW_Pin = 3;                      // button to ground (shared with serial RX)
+
+#if TOUCH_PANEL
+// Outputs of the touch chip (TS04), by pad: low while the pad is touched. Traced on the
+// board (pad -> CSn -> OUTn -> GPIO) and, for pads 1 and 3, checked by touching (2026-12-22).
+// GPIO0 and GPIO2 also choose how the ESP8266 starts, so must not be low at power-on.
+const int TOUCH_PINS[PANEL_RELAYS] = {5, 2, 4, 0};
+const bool HAS_STATUS_LED = false;  // its pin, GPIO2, is pad 2's
+#else
+const bool HAS_STATUS_LED = true;
+#endif
 
 // ---- Settings ---------------------------------------------------------------
 
-const int AUTO_OFF_RELAY = 8;  // this relay switches itself off...
+const int AUTO_OFF_RELAY = 8;  // this relay, where there is one, switches itself off...
 const uint32_t AUTO_OFF_MS = 5UL * 60UL * 1000UL;  // ...after this long
 
 const uint32_t RELAY_STEP_MS = 60;  // between switching one relay and the next
@@ -108,7 +125,7 @@ bool storageReady = false;
 
 bool relays[MAX_RELAYS] = {};       // as they should be
 bool relaysShown[MAX_RELAYS] = {};  // as they are: follows `relays` one at a time
-int relayCount = RELAYS_PER_MODULE;
+int relayCount = TOUCH_PANEL ? PANEL_RELAYS : RELAYS_PER_MODULE;
 RestartState restartState;
 uint32_t uptime = 0;  // seconds
 uint32_t lowestHeap = UINT32_MAX;
@@ -362,14 +379,20 @@ const uint32_t RESTART_STATE_ADDRESS = 32;
 
 bool diagHold = false;  // temporary output diagnostics; cleared by /diag?action=release
 
-// Always shifts out every possible module, so none is left with stale outputs.
+// Always shifts out every possible output, so none is left stale. The last one
+// shifted out ends up first in the chain.
 void writeRelays() {
   if (diagHold) return;
+#if TOUCH_PANEL
+  bool outputs[MAX_RELAYS];
+  panelOutputs(relaysShown, outputs);  // the pad LEDs follow the relays as they switch
+#else
+  const bool *outputs = relaysShown;
+#endif
   digitalWrite(RCLK_Pin, LOW);
   for (int i = MAX_RELAYS - 1; i >= 0; i--) {
     digitalWrite(SRCLK_Pin, LOW);
-    bool bit = relaysShown[i];
-    digitalWrite(SER_Pin, bit ? HIGH : LOW);
+    digitalWrite(SER_Pin, outputs[i] ? HIGH : LOW);
     delayMicroseconds(1);
     digitalWrite(SRCLK_Pin, HIGH);
     delayMicroseconds(1);
@@ -427,6 +450,19 @@ void updateRelays() {
   saveRestartState();
   lastWrite = now;
 }
+
+#if TOUCH_PANEL
+TouchPad touchPads[PANEL_RELAYS];
+
+// Each touch switches its pad's relay over.
+void checkTouchPads() {
+  for (int i = 0; i < PANEL_RELAYS; i++) {
+    if (!touchPads[i].update(digitalRead(TOUCH_PINS[i]) == LOW, millis())) continue;
+    LOG("Pad %d touched\n", i + 1);
+    setRelay(i, !relays[i]);
+  }
+}
+#endif
 
 // ---- Clock ------------------------------------------------------------------
 //
@@ -672,7 +708,7 @@ void loadConfig() {
     config = backup;
     if (storageReady) writeConfigFile(config);
   }
-  if (configured) relayCount = config.cmp * RELAYS_PER_MODULE;
+  if (configured && !TOUCH_PANEL) relayCount = config.cmp * RELAYS_PER_MODULE;  // the panel ignores cmp
 }
 
 void saveConfigIfRequested() {
@@ -916,13 +952,15 @@ void handleDiag(AsyncWebServerRequest *request) {
   if (!authorize(request)) return;
   const String &action = request->arg("action");
   if (action == "read") {
-    static const int pins[] = {0, 2, 3, 4, 5, 12, 13, 14, 15, 16};
-    char json[192];
+    // With tx=1, TX (GPIO1) is made an input first: no more log output until a restart.
+    if (request->arg("tx") == "1") pinMode(1, INPUT_PULLUP);
+    static const int pins[] = {0, 1, 2, 3, 4, 5, 9, 10, 12, 13, 14, 15, 16};
+    char json[256];
     size_t n = snprintf(json, sizeof(json), "{");
     for (int pin : pins)
       if (n < sizeof(json) - 1)
         n += snprintf(json + n, sizeof(json) - n, "%s\"%d\":%d", pin == 0 ? "" : ",", pin, digitalRead(pin));
-    if (n < sizeof(json) - 1) snprintf(json + n, sizeof(json) - n, "}");
+    if (n < sizeof(json) - 1) snprintf(json + n, sizeof(json) - n, ",\"a0\":%d}", analogRead(A0));
     request->send(200, "application/json", json);
     return;
   }
@@ -950,11 +988,11 @@ void handleDiag(AsyncWebServerRequest *request) {
   }
   if (action == "release") {
     diagHold = false;
-    pinMode(0, INPUT);
-    pinMode(4, INPUT);
-    pinMode(5, INPUT);
-    pinMode(15, INPUT);
-    pinMode(16, INPUT);
+    for (int pin : {0, 4, 5, 12, 13, 14, 15, 16})
+      if (pin != SER_Pin && pin != RCLK_Pin && pin != SRCLK_Pin) pinMode(pin, INPUT);
+    pinMode(SER_Pin, OUTPUT);
+    pinMode(RCLK_Pin, OUTPUT);
+    pinMode(SRCLK_Pin, OUTPUT);
     writeRelays();
     reply(request, 200, "true");
     return;
@@ -1328,6 +1366,7 @@ void updateStatistics() {
 }
 
 void updateLed() {
+  if (!HAS_STATUS_LED) return;
   static bool started = false;
   bool on = false;
   if (button.isErasing(millis())) {
@@ -1347,12 +1386,18 @@ void setup() {
   resumeRelays();  // before anything slow
 
   Serial.begin(115200, SERIAL_8N1, SERIAL_TX_ONLY);  // RX is the button pin
-  pinMode(LED_Pin, OUTPUT);
-  digitalWrite(LED_Pin, LOW);
+  if (HAS_STATUS_LED) {
+    pinMode(LED_Pin, OUTPUT);
+    digitalWrite(LED_Pin, LOW);
+  }
   pinMode(SW_Pin, INPUT_PULLUP);
+#if TOUCH_PANEL
+  for (int pin : TOUCH_PINS) pinMode(pin, INPUT_PULLUP);
+#endif
 
   loadConfig();
   for (int i = relayCount; i < MAX_RELAYS; i++) relays[i] = false;
+  if (AUTO_OFF_RELAY > relayCount) autoOffArmed = false;  // its timer may have come through a restart
   dbReady = storageReady && openDatabase();
   if (!dbReady) LOG("Could not open the schedules\n");
   LOG("\n%s, %d relays, %lu schedules\n", configured ? "Configured" : "Not configured", relayCount,
@@ -1366,6 +1411,9 @@ void setup() {
 
 void loop() {
   checkButton();
+#if TOUCH_PANEL
+  checkTouchPads();
+#endif
   updateClock();
   applyScheduleChanges();
   runSchedules();

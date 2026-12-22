@@ -10,7 +10,8 @@
 #include <string>
 
 typedef uint8_t byte;
-enum { LOW = 0, HIGH = 1, OUTPUT, INPUT_PULLUP };
+enum { LOW = 0, HIGH = 1, INPUT, OUTPUT, INPUT_PULLUP };
+const int A0 = 17;
 enum { SERIAL_8N1, SERIAL_TX_ONLY };
 #define PROGMEM
 #define pgm_read_byte(p) (*(const uint8_t *)(p))
@@ -25,6 +26,8 @@ class String {
   const char *c_str() const { return s_.c_str(); }
   size_t length() const { return s_.length(); }
   bool operator==(const char *o) const { return s_ == o; }
+  bool operator!=(const char *o) const { return s_ != o; }
+  char operator[](size_t i) const { return s_[i]; }
   String &operator+=(const String &o) { s_ += o.s_; return *this; }
   String &operator+=(char c) { s_ += c; return *this; }
   String &operator+=(int v) { s_ += std::to_string(v); return *this; }
@@ -41,6 +44,7 @@ void optimistic_yield(uint32_t);
 void pinMode(int pin, int mode);
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
+int analogRead(int pin);
 void configTime(const char *tz, const char *server1, const char *server2 = nullptr, const char *server3 = nullptr);
 bool getLocalTime(struct tm *info, uint32_t ms = 5000);
 

@@ -21,9 +21,12 @@ export SMART_SWITCH_SIGNING_KEY="$OUT/key/ota_private.pem"
 mkdir "$OUT/include"
 SMART_SWITCH_KEY_HEADER="$OUT/include/ota_key.h" python3 scripts/ota.py keygen > /dev/null
 
-"$CXX" "${FLAGS[@]}" -Wno-format-security -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -I"$OUT/include" -Itests/sim/include -Iinclude -Iweb/dist \
-  -I"$LIBS/EDB" -I"$LIBS/ArduinoJson/src" \
-  tests/sim/sim.cpp "$LIBS/EDB/EDB.cpp" -o "$OUT/sim"
+build_sim() {  # the simulated device; the arguments go to the compiler
+  "$CXX" "${FLAGS[@]}" -Wno-format-security -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -I"$OUT/include" -Itests/sim/include -Iinclude -Iweb/dist \
+    -I"$LIBS/EDB" -I"$LIBS/ArduinoJson/src" \
+    tests/sim/sim.cpp "$LIBS/EDB/EDB.cpp" "$@"
+}
+build_sim -o "$OUT/sim"  # relay modules, as on black boards
 
 if [ "${1:-}" = serve ]; then
   echo "Simulated device at http://127.0.0.1:${2:-8080} (Ctrl-C to stop)"
@@ -32,7 +35,9 @@ if [ "${1:-}" = serve ]; then
   exit
 fi
 
+build_sim -DTOUCH_PANEL=1 -o "$OUT/sim_panel"  # as the standard build
+
 npm --prefix web test --silent
 "$CXX" "${FLAGS[@]}" -Wall -Wextra tests/test_logic.cpp -o "$OUT/logic"
 "$OUT/logic"
-python3 tests/test_device.py "$OUT/sim" "$@"
+SIM_PANEL="$OUT/sim_panel" python3 tests/test_device.py "$OUT/sim" "$@"
