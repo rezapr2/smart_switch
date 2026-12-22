@@ -22,8 +22,8 @@ mkdir "$OUT/include"
 SMART_SWITCH_KEY_HEADER="$OUT/include/ota_key.h" python3 scripts/ota.py keygen > /dev/null
 
 "$CXX" "${FLAGS[@]}" -Wno-format-security -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -I"$OUT/include" -Itests/sim/include -Iinclude -Iweb/dist \
-  -I"$LIBS/EDB" -I"$LIBS/Sodaq_DS3231/src" -I"$LIBS/ArduinoJson/src" \
-  tests/sim/sim.cpp "$LIBS/EDB/EDB.cpp" "$LIBS/Sodaq_DS3231/src/Sodaq_DS3231.cpp" -o "$OUT/sim"
+  -I"$LIBS/EDB" -I"$LIBS/ArduinoJson/src" \
+  tests/sim/sim.cpp "$LIBS/EDB/EDB.cpp" -o "$OUT/sim"
 
 if [ "${1:-}" = serve ]; then
   echo "Simulated device at http://127.0.0.1:${2:-8080} (Ctrl-C to stop)"

@@ -15,7 +15,6 @@
 SerialStub Serial;
 EspStub ESP;
 WiFiStub WiFi;
-WireStub Wire;
 UpdaterClass Update;
 EEPROMStub EEPROM;
 fs::FS SPIFFS;
@@ -29,12 +28,40 @@ static std::string chain(64, '1'), outputs(64, '1');  // power-on state: worst c
 static int switched = 0, mostAtOnce = 0;               // outputs changed since starting
 static bool noisy = false;
 
+// Simulated NTP server: set with /__sim?ntp=YYYY-MM-DD HH:MM:SS (UTC).
+static bool ntpConfigured = false, ntpSet = false;
+static uint32_t ntpBase = 0, ntpAt = 0;
+static int ntpCalls = 0;
+static std::string ntpTz, ntpServers;
+
 static uint64_t realMs() {
   timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1000ULL + t.tv_nsec / 1000000;
 }
 uint32_t millis() { return (uint32_t)realMs() + skipped; }
+
+void configTime(const char *tz, const char *server1, const char *server2, const char *server3) {
+  ntpConfigured = true;
+  ntpTz = tz ? tz : "";
+  ntpServers = std::string(server1 ? server1 : "") + " " + (server2 ? server2 : "") + " " +
+               (server3 ? server3 : "");
+  ntpCalls++;
+}
+bool getLocalTime(struct tm *info, uint32_t) {
+  if (!ntpConfigured || !ntpSet || WiFi.status() != WL_CONNECTED) return false;
+  uint32_t epoch = ntpBase + (millis() - ntpAt) / 1000;
+  int y, mo, d, h, m, s;
+  epochToDateTime(epoch, y, mo, d, h, m, s);
+  memset(info, 0, sizeof(*info));
+  info->tm_year = y - 1900;
+  info->tm_mon = mo - 1;
+  info->tm_mday = d;
+  info->tm_hour = h;
+  info->tm_min = m;
+  info->tm_sec = s;
+  return true;
+}
 void delayMicroseconds(unsigned) {}
 void optimistic_yield(uint32_t) { simYield(); }
 void pinMode(int, int) {}
@@ -66,10 +93,6 @@ static std::string hex(const uint8_t *data, size_t size) {
   setenv("SIM_RTC", hex(ESP.rtcMemory, sizeof(ESP.rtcMemory)).c_str(), 1);
   setenv("SIM_RESTARTS", std::to_string(atoi(getenv("SIM_RESTARTS") ?: "0") + 1).c_str(), 1);
   setenv("SIM_OUTPUTS", outputs.c_str(), 1);
-  std::string clock;
-  Wire.refresh();
-  for (int i = 0; i < 7; i++) clock += std::to_string(Wire.reg[i]) + " ";
-  setenv("SIM_CLOCK", clock.c_str(), 1);
   close(listener);
   execv(args[0], args);
   abort();
@@ -92,11 +115,11 @@ static void parseArgs(const std::string &s, AsyncWebServerRequest &r) {
     if (e != std::string::npos) r.args[decode(p.substr(0, e))] = String(decode(p.substr(e + 1)));
   }
 }
-static bool parseTime(const char *text, uint8_t *reg) {
+static bool parseUtc(const char *text, uint32_t &epoch) {
   int y, mo, d, h, m, s;
   if (sscanf(text, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &m, &s) != 6) return false;
-  int v[] = {s, m, h, 1, d, mo, y - 2000};
-  for (int i = 0; i < 7; i++) reg[i] = WireStub::bcd(v[i]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59) return false;
+  epoch = (uint32_t)(daysFromCivil(y, mo, d) * 86400 + h * 3600 + m * 60 + s);
   return true;
 }
 
@@ -105,8 +128,11 @@ static bool crashRequested = false;
 static void control(AsyncWebServerRequest &r) {
   if (r.arg("skip").length()) skipped += atol(r.arg("skip").c_str());
   if (r.arg("button").length()) buttonDown = r.arg("button") == "1";
-  if (r.arg("clock").length() && parseTime(r.arg("clock").c_str(), Wire.reg)) Wire.start();
-  if (r.arg("bad_clock").length() && parseTime(r.arg("bad_clock").c_str(), Wire.bad)) Wire.badReadings = 1;
+  if (r.arg("ntp").length() && parseUtc(r.arg("ntp").c_str(), ntpBase)) {
+    ntpSet = true;
+    ntpAt = millis();
+  }
+  if (r.arg("ntp_off") == "1") ntpSet = false;
   if (r.arg("noise").length()) {  // flips an output
     int i = atoi(r.arg("noise").c_str());
     outputs[i] = outputs[i] == '1' ? '0' : '1';
@@ -120,7 +146,8 @@ static void control(AsyncWebServerRequest &r) {
          "\",\"ap_password\":\"" + WiFi.apPassword + "\",\"sta\":\"" + WiFi.staName + "\",\"restarts\":" +
          (getenv("SIM_RESTARTS") ?: "0") + ",\"switched\":" + std::to_string(switched) + ",\"most_at_once\":" +
          std::to_string(mostAtOnce) + ",\"attempts\":" + std::to_string(WiFi.attempts) + ",\"given_up\":" +
-         std::to_string(WiFi.givenUp) + ",\"scans\":" + std::to_string(WiFi.scans) + "}"));
+         std::to_string(WiFi.givenUp) + ",\"scans\":" + std::to_string(WiFi.scans) + ",\"ntp_calls\":" +
+         std::to_string(ntpCalls) + ",\"ntp_tz\":\"" + ntpTz + "\",\"ntp_servers\":\"" + ntpServers + "\"}"));
 }
 
 static AsyncWebServer::Route *findRoute(const AsyncWebServerRequest &r) {
@@ -245,9 +272,6 @@ int main(int, char **argv) {
   args = argv;
   signal(SIGPIPE, SIG_IGN);
   if (getenv("SIM_OUTPUTS")) chain = outputs = getenv("SIM_OUTPUTS");
-  std::istringstream clock(getenv("SIM_CLOCK") ?: "");
-  for (int i = 0, v; i < 7 && clock >> v; i++) Wire.reg[i] = v;
-  Wire.start();
   ESP.reset.reason = atoi(getenv("SIM_REASON") ?: "0");
   if (ESP.reset.reason != 4) ESP.reset.exccause = 28, ESP.reset.epc1 = 0x40201234;
   const char *rtcText = getenv("SIM_RTC");

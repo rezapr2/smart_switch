@@ -45,33 +45,51 @@ static void testButton(uint32_t now) {
   CHECK(press(d, now, 5000) == Button::NONE && !d.isErasing(now));
 }
 
-static void testClockFilter(uint32_t now) {
-  const uint32_t start = 1800000000;
-  ClockFilter f;
-  uint32_t t = start;
-  auto next = [&](int64_t error = 0) { now += 1000; t++; return f.add(true, (uint32_t)(t + error), now); };
-  CHECK(!next() && !next() && next());  // needs three that agree
-  for (int i = 0; i < 100000; i++) CHECK(next());  // longer than a day
-  for (int64_t error : {int64_t(-400000000), int64_t(-60), int64_t(60), int64_t(3600), int64_t(1200000000)}) {
-    CHECK(!next(error));  // one bad reading
-    CHECK(!next() && !next() && next());
-    CHECK(!next(error) && !next(error * 2) && !next(error) && !next() && !next() && next());
+static void testClock() {
+  uint32_t epoch;
+  CHECK(dateTimeToEpoch(2027, 3, 5, 7, 4, 9, epoch) && epoch == 1804230249);
+  CHECK(dateTimeToEpoch(2020, 1, 1, 0, 0, 0, epoch) && epoch == EPOCH_MIN && isValidEpoch(epoch));
+  CHECK(dateTimeToEpoch(2099, 12, 31, 23, 59, 59, epoch) && epoch == EPOCH_MAX && isValidEpoch(epoch));
+  CHECK(!isValidEpoch(EPOCH_MIN - 1) && !isValidEpoch(EPOCH_MAX + 1));
+  CHECK(!dateTimeToEpoch(2027, 2, 29, 0, 0, 0, epoch) && !dateTimeToEpoch(2000, 1, 1, 0, 0, 0, epoch));
+  for (int year = 2020; year <= 2099; year += 7)
+    for (int month = 1; month <= 12; month++) {
+      for (int day : {1, 28}) {
+        CHECK(dateTimeToEpoch(year, month, day, 13, 45, 59, epoch));
+        int y, mo, d, h, mi, s;
+        epochToDateTime(epoch, y, mo, d, h, mi, s);
+        CHECK(y == year && mo == month && d == day && h == 13 && mi == 45 && s == 59);
+        CHECK(epochToHhmm(epoch) == 1345);
+      }
+    }
+  CHECK(dateTimeToEpoch(2028, 2, 29, 0, 0, 0, epoch));
+  int y, mo, d, h, mi, s;
+  epochToDateTime(epoch, y, mo, d, h, mi, s);
+  CHECK(y == 2028 && mo == 2 && d == 29 && epochToHhmm(epoch) == 0);
+  CHECK(dateTimeToEpoch(2027, 3, 5, 0, 15, 0, epoch) && epochToHhmm(epoch) == 15);
+
+  int16_t tz;
+  CHECK(parseTimezone("0", tz) && tz == 0 && parseTimezone("210", tz) && tz == 210);
+  CHECK(parseTimezone("-300", tz) && tz == -300);
+  CHECK(parseTimezone("840", tz) && tz == 840 && parseTimezone("-720", tz) && tz == -720);
+  for (const char *bad : {"", "+210", "841", "-721", "210x", " 210", "--1", "x", "99999999999999999999"})
+    CHECK(!parseTimezone(bad, tz));
+
+  // The clock kept in RTC memory notices any damage, and only survives our restarts.
+  ClockState c;
+  memset(&c, 0xA5, sizeof(c));
+  CHECK(!isClockIntact(c));
+  c.epoch = 1804230249;
+  c.tz = 210;
+  sealClock(c);
+  CHECK(isClockIntact(c));
+  for (size_t i = 0; i < sizeof(c) * 8; i++) {
+    ClockState copy = c;
+    ((uint8_t *)&copy)[i / 8] ^= 1 << i % 8;
+    CHECK(!isClockIntact(copy));
   }
-  CHECK(!f.add(false, 0, now) && !next() && !next() && next());
-  // a clock that really was changed is believed after a moment
-  t += 86400;
-  CHECK(!next() && !next() && next());
-  // or at once if the device changed it
-  t -= 86400;
-  f.trust(t, now);
-  CHECK(next());
-  // a clock that has stopped is not
-  int believed = 0;
-  for (int i = 0; i < 100; i++) believed += f.add(true, t, now += 1000);
-  CHECK(believed < 60);
-  // a slightly fast or slow one is
-  ClockFilter drifting;
-  for (int i = 0; i < 20000; i++) CHECK(drifting.add(true, start + i + i / 5000, now += 1000) || i < 2);
+  CHECK(keepsRtc(1) && keepsRtc(2) && keepsRtc(3) && keepsRtc(4));
+  CHECK(!keepsRtc(0) && !keepsRtc(5) && !keepsRtc(6) && !keepsRtc(255));
 }
 
 static void testWifiRetry(uint32_t now) {
@@ -187,9 +205,9 @@ int main() {
   CHECK(checksum("123456789", 9) == 0xCBF43926);  // the standard check values
   CHECK(recordChecksum("123456789", 9) == 0x29B1);
 
+  testClock();
   for (uint32_t now : {0u, 1000u, UINT32_MAX - 5000 + 1 - (UINT32_MAX - 4999) % 100}) {  // millis() wraps around
     testButton(now);
-    testClockFilter(now);
     testWifiRetry(now);
   }
   testRestartState();

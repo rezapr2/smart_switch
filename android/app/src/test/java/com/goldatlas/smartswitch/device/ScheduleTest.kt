@@ -1,9 +1,12 @@
 package com.goldatlas.smartswitch.device
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDateTime
+import java.time.ZoneId
 
 class ScheduleTest {
     @Test
@@ -29,6 +32,27 @@ class ScheduleTest {
         val t = LocalDateTime.of(2027, 3, 5, 7, 4, 9)
         assertEquals(t, DeviceTime.toLocal(DeviceTime.fromLocal(t)))
         assertEquals(1804230249L, DeviceTime.fromLocal(t))
+    }
+
+    @Test
+    fun timezoneOffsetIsMinutesEastOfUtc() {
+        val winter = LocalDateTime.of(2027, 1, 15, 12, 0)
+        val summer = LocalDateTime.of(2027, 7, 15, 12, 0)
+        assertEquals(210, DeviceTime.timezoneOffsetMinutes(winter, ZoneId.of("Asia/Tehran")))
+        assertEquals(-300, DeviceTime.timezoneOffsetMinutes(winter, ZoneId.of("America/New_York")))
+        assertEquals(-240, DeviceTime.timezoneOffsetMinutes(summer, ZoneId.of("America/New_York")))
+        assertEquals(0, DeviceTime.timezoneOffsetMinutes(winter, ZoneId.of("UTC")))
+    }
+
+    @Test
+    fun clockIsSyncedWhenUnsetOrOff() {
+        val phone = LocalDateTime.of(2027, 3, 5, 7, 4, 9)
+        val device = DeviceTime.fromLocal(phone)
+        assertTrue(DeviceTime.needsSync(timeValid = false, deviceTime = device, phoneTime = phone))
+        assertFalse(DeviceTime.needsSync(timeValid = true, deviceTime = device, phoneTime = phone))
+        assertFalse(DeviceTime.needsSync(timeValid = true, deviceTime = device + 20, phoneTime = phone))
+        assertTrue(DeviceTime.needsSync(timeValid = true, deviceTime = device + 60, phoneTime = phone))
+        assertTrue(DeviceTime.needsSync(timeValid = true, deviceTime = device - 60, phoneTime = phone))
     }
 
     @Test

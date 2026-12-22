@@ -86,3 +86,43 @@ button.back { margin-top: 8px; background: #e3e6eb; color: var(--text); }
 .search { margin: 8px 0 0; }
 .search:empty { display: none; }
 button:disabled { opacity: 0.6; cursor: default; }
+
+.title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.title-row h1 { flex: 1; }
+button.link {
+  width: auto;
+  margin: 0;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  text-decoration: underline;
+}
+
+.bulk { display: flex; gap: 8px; margin-top: 12px; }
+.bulk button { flex: 1; margin-top: 0; }
+.bulk button.secondary { background: #e3e6eb; color: var(--text); }
+
+.relays {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.relay {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: auto;
+  margin-top: 0;
+  padding: 10px 8px;
+  border-radius: 8px;
+  background: #e3e6eb;
+  color: var(--text);
+  text-align: start;
+}
+.relay.on { background: var(--accent); color: #fff; }
+.relay-state { font-size: 13px; opacity: 0.85; }
+
+.hint { margin-top: 12px; }
+.meta { margin: 12px 0 0; font-size: 13px; }

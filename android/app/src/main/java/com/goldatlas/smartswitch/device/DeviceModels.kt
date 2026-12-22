@@ -3,7 +3,9 @@ package com.goldatlas.smartswitch.device
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.ZoneOffset
+import kotlin.math.abs
 
 /** The reply to `/command?action=get_status`. Fields missing from older firmware take these defaults. */
 @Serializable
@@ -88,9 +90,24 @@ object RelayPattern {
  * were UTC. These convert between it and the phone's local time.
  */
 object DeviceTime {
+    /** How far the device clock may be from the phone's before the app sets it again. */
+    const val SYNC_TOLERANCE_SECONDS = 30L
+
     fun fromLocal(time: LocalDateTime): Long = time.toEpochSecond(ZoneOffset.UTC)
 
     fun toLocal(deviceTime: Long): LocalDateTime = LocalDateTime.ofEpochSecond(deviceTime, 0, ZoneOffset.UTC)
+
+    /** Minutes east of UTC at [time] in [zone], sent to the device so its NTP sync gives local time. */
+    fun timezoneOffsetMinutes(time: LocalDateTime, zone: ZoneId = ZoneId.systemDefault()): Int =
+        zone.rules.getOffset(time).totalSeconds / 60
+
+    /** Whether the device clock should be set from the phone: not set, or off by more than [toleranceSeconds]. */
+    fun needsSync(
+        timeValid: Boolean,
+        deviceTime: Long,
+        phoneTime: LocalDateTime,
+        toleranceSeconds: Long = SYNC_TOLERANCE_SECONDS,
+    ): Boolean = !timeValid || abs(deviceTime - fromLocal(phoneTime)) >= toleranceSeconds
 
     fun hhmm(hour: Int, minute: Int): Long = hour * 100L + minute
 

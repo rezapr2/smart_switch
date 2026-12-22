@@ -4,7 +4,7 @@
 #include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <FS.h>
-#include <Wire.h>
+#include <time.h>
 
 #include <BearSSLHelpers.h>
 #include <Updater.h>
@@ -13,7 +13,6 @@
 #include <EDB.h>
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
-#include <Sodaq_DS3231.h>
 
 #include <functional>
 #include <memory>
@@ -40,9 +39,12 @@
 #define BOARD_NAME "standard"
 #endif
 
-const int SER_Pin = BLACK_BOARD ? 0 : 13;  // 74HC595 pin 14: serial data
-const int RCLK_Pin = 12;                   // 74HC595 pin 12: latch
-const int SRCLK_Pin = 14;                  // 74HC595 pin 11: shift clock
+// Measured on the Rev 1.1 board with a multimeter (2026-12-22):
+// U9 pin 14 (serial data) -> GPIO16, U9 pin 11 (shift clock) -> GPIO13,
+// U9 pin 12 (latch) -> GPIO14. The previous 13/12/14 assignment was wrong.
+const int SER_Pin = BLACK_BOARD ? 0 : 16;  // 74HC595 pin 14: serial data
+const int RCLK_Pin = 14;                   // 74HC595 pin 12: latch
+const int SRCLK_Pin = 13;                  // 74HC595 pin 11: shift clock
 const int LED_Pin = 2;                     // active low
 const int SW_Pin = 3;                      // button to ground (shared with serial RX)
 
@@ -63,6 +65,15 @@ const char *const DAMAGED_DB_FILE = "/db/schedules.bad";
 const char *const OLD_DB_FILE = "/db/scenario.db";  // from before EDB 2.0
 const char *const CONFIG_FILE = "/system/config.txt";
 const char *const CONFIG_TEMP_FILE = "/system/config.new";
+const char *const TZ_FILE = "/system/tz.txt";
+const char *const TZ_TEMP_FILE = "/system/tz.new";
+
+// NTP gives UTC; the device clock is local time (see the clock section).
+// configTime takes three servers at a time, so ntp.day.ir is always used and
+// the others take turns (see updateNtp).
+const char *const NTP_POSIX_TZ = "UTC0";
+const char *const NTP_SERVERS[] = {"ntp.day.ir", "pool.ntp.org", "time.nist.gov", "time.google.com"};
+constexpr uint8_t NTP_SERVER_COUNT = sizeof(NTP_SERVERS) / sizeof(NTP_SERVERS[0]);
 
 const IPAddress AP_IP(192, 168, 2, 1);
 const IPAddress AP_SUBNET(255, 255, 255, 0);
@@ -104,11 +115,19 @@ uint32_t lowestHeap = UINT32_MAX;
 volatile bool autoOffArmed = false;
 volatile uint32_t autoOffStart = 0;
 
-DateTime clockNow;  // the last believable reading
+// The clock is local wall-clock time, kept by millis() and in RTC memory across
+// restarts and updates (not power cuts).
+uint32_t clockEpoch = 0;      // local time at clockSyncedAt, as if UTC
+uint32_t clockSyncedAt = 0;   // millis() when the clock showed clockEpoch
 bool clockValid = false;
-ClockFilter clockFilter;
+int16_t clockTz = TZ_UNKNOWN;  // minutes east of UTC, for NTP
+bool ntpStarted = false;
+uint32_t lastNtpCheck = 0;
 bool setClockPending = false;
-DateTime setClockTo;
+uint32_t setClockEpoch = 0;
+int16_t setClockTz = TZ_UNKNOWN;
+bool setClockTzGiven = false;
+bool saveTzPending = false;
 
 bool saveConfigPending = false;
 Config configToSave;
@@ -301,15 +320,16 @@ void applyScheduleChanges() {
 }
 
 void setRelay(int index, bool on);
+uint32_t deviceEpoch();
 
 // Evaluates every schedule once per clock minute.
 void runSchedules() {
   static uint32_t lastMinute = 0;
   if (!dbReady || !clockValid) return;
-  uint32_t epoch = clockNow.getEpoch();
+  uint32_t epoch = deviceEpoch();
   if (epoch / 60 == lastMinute) return;
   lastMinute = epoch / 60;
-  uint32_t hhmm = toHhmm(clockNow.hour(), clockNow.minute());
+  uint32_t hhmm = epochToHhmm(epoch);
 
   StorageLock lock;
   for (unsigned long id = 1; id <= MAX_SCHEDULES; id++) {
@@ -340,12 +360,16 @@ void setRelay(int index, bool on) {
 // In words, after the 128 bytes that the bootloader uses for updates.
 const uint32_t RESTART_STATE_ADDRESS = 32;
 
+bool diagHold = false;  // temporary output diagnostics; cleared by /diag?action=release
+
 // Always shifts out every possible module, so none is left with stale outputs.
 void writeRelays() {
+  if (diagHold) return;
   digitalWrite(RCLK_Pin, LOW);
   for (int i = MAX_RELAYS - 1; i >= 0; i--) {
     digitalWrite(SRCLK_Pin, LOW);
-    digitalWrite(SER_Pin, relaysShown[i] ? HIGH : LOW);
+    bool bit = relaysShown[i];
+    digitalWrite(SER_Pin, bit ? HIGH : LOW);
     delayMicroseconds(1);
     digitalWrite(SRCLK_Pin, HIGH);
     delayMicroseconds(1);
@@ -405,33 +429,137 @@ void updateRelays() {
 }
 
 // ---- Clock ------------------------------------------------------------------
+//
+// There is no clock chip: the time comes from the phone (set_datetime) or from
+// NTP when the home Wi-Fi has internet, and runs on millis() in between.
 
-void readClock() {
-  static uint32_t lastBelieved = 0;
-  DateTime reading = rtc.now();
-  bool plausible = isValidDateTime(reading.year(), reading.month(), reading.date(), reading.hour(),
-                                   reading.minute(), reading.second());
-  if (!plausible) Wire.status();  // frees the bus if the chip is stuck halfway through a reply
-  if (clockFilter.add(plausible, plausible ? reading.getEpoch() : 0, millis())) {
-    clockNow = reading;
-    clockValid = true;
-    lastBelieved = millis();
-  } else if (millis() - lastBelieved > 10000) {
-    clockValid = false;
+uint32_t deviceEpoch() {
+  return clockValid ? clockEpoch + (millis() - clockSyncedAt) / 1000 : 0;
+}
+
+// In words, after the 128 bytes that the bootloader uses for updates.
+const uint32_t CLOCK_STATE_ADDRESS = 48;
+
+void saveClockState() {
+  ClockState state = {};
+  state.epoch = clockValid ? clockEpoch : 0;
+  state.tz = clockTz;
+  sealClock(state);
+  ESP.rtcUserMemoryWrite(CLOCK_STATE_ADDRESS, (uint32_t *)&state, sizeof(state));
+}
+
+void clearClockState() {
+  ClockState state;
+  memset(&state, 0, sizeof(state));
+  ESP.rtcUserMemoryWrite(CLOCK_STATE_ADDRESS, (uint32_t *)&state, sizeof(state));
+}
+
+void setClock(uint32_t epoch, uint32_t now) {
+  clockEpoch = epoch;
+  clockSyncedAt = now;
+  clockValid = isValidEpoch(epoch);
+  saveClockState();
+}
+
+// The time zone from the phone is kept in the file system so NTP still knows it
+// after a power cut.
+void saveTzFile() {
+  if (!storageReady) return;
+  StorageLock lock;
+  char text[16];
+  int length = snprintf(text, sizeof(text), "%d", (int)clockTz);
+  File file = storage.open(TZ_TEMP_FILE, "w");
+  if (!file) return;
+  bool ok = file.write((const uint8_t *)text, length) == (size_t)length;
+  file.close();
+  if (ok) {
+    storage.remove(TZ_FILE);
+    ok = storage.rename(TZ_TEMP_FILE, TZ_FILE);
   }
+  if (!ok) storage.remove(TZ_TEMP_FILE);
+}
+
+void loadClock() {
+  if (storageReady) {
+    File file = storage.open(TZ_FILE, "r");
+    if (file) {
+      char text[16] = {};
+      size_t length = file.read((uint8_t *)text, sizeof(text) - 1);
+      file.close();
+      while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\r' || text[length - 1] == ' '))
+        text[--length] = '\0';
+      int16_t tz;
+      if (parseTimezone(text, tz)) clockTz = tz;
+    }
+  }
+  if (!keepsRtc(ESP.getResetInfoPtr()->reason)) return;
+  ClockState state = {};
+  ESP.rtcUserMemoryRead(CLOCK_STATE_ADDRESS, (uint32_t *)&state, sizeof(state));
+  if (!isClockIntact(state)) return;
+  if (state.tz >= TZ_MIN && state.tz <= TZ_MAX) clockTz = (int16_t)state.tz;
+  if (!isValidEpoch(state.epoch)) return;
+  clockEpoch = state.epoch;
+  clockSyncedAt = millis();
+  clockValid = true;
+}
+
+bool readNtpUtc(uint32_t &epoch) {
+  struct tm time;
+  if (!getLocalTime(&time, 0)) return false;
+  return dateTimeToEpoch(time.tm_year + 1900, time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min,
+                         time.tm_sec, epoch);
+}
+
+void updateNtp(uint32_t now) {
+  if (WiFi.status() != WL_CONNECTED) {
+    ntpStarted = false;
+    return;
+  }
+  if (!ntpStarted) {
+    // The SDK holds at most three servers: keep ntp.day.ir and rotate the other two.
+    static uint8_t ntpRotation = 0;
+    const uint8_t first = 1 + ntpRotation % (NTP_SERVER_COUNT - 1);
+    const uint8_t second = 1 + (ntpRotation + 1) % (NTP_SERVER_COUNT - 1);
+    ntpRotation = (ntpRotation + 1) % (NTP_SERVER_COUNT - 1);
+    configTime(NTP_POSIX_TZ, NTP_SERVERS[0], NTP_SERVERS[first], NTP_SERVERS[second]);
+    ntpStarted = true;
+    lastNtpCheck = now - 1000;  // ask on this pass
+  }
+  if (clockTz == TZ_UNKNOWN || now - lastNtpCheck < 1000) return;
+  lastNtpCheck = now;
+  uint32_t utc;
+  if (!readNtpUtc(utc)) return;
+  int64_t local = (int64_t)utc + (int64_t)clockTz * 60;
+  if (local < EPOCH_MIN || local > EPOCH_MAX) return;
+  int64_t difference = local - (int64_t)deviceEpoch();
+  if (!clockValid || difference >= 2 || difference <= -2) setClock((uint32_t)local, now);
 }
 
 void updateClock() {
-  static uint32_t lastRead = 0;
+  uint32_t now = millis();
   if (setClockPending) {
     setClockPending = false;
-    rtc.setDateTime(setClockTo);
-    clockFilter.trust(setClockTo.getEpoch(), millis());
-  } else if (millis() - lastRead < 1000) {
-    return;
+    if (setClockTzGiven && setClockTz != clockTz) {
+      clockTz = setClockTz;
+      saveTzPending = true;
+    }
+    setClock(setClockEpoch, now);
   }
-  lastRead = millis();
-  readClock();
+  if (clockValid) {
+    uint32_t elapsed = now - clockSyncedAt;
+    if (elapsed >= 1000) {
+      uint32_t seconds = elapsed / 1000;
+      clockEpoch += seconds;
+      clockSyncedAt += seconds * 1000;
+      if (!isValidEpoch(clockEpoch)) clockValid = false;
+      saveClockState();
+    }
+  }
+  updateNtp(now);
+  if (saveTzPending) {
+    saveTzPending = false;
+    saveTzFile();
+  }
 }
 
 // ---- Configuration ----------------------------------------------------------
@@ -563,10 +691,16 @@ void saveConfigIfRequested() {
 void factoryReset() {
   LOG("Factory reset\n");
   writeConfigBackup(ConfigBackup{});
+  clearClockState();
+  clockValid = false;
+  clockTz = TZ_UNKNOWN;
+  setClockPending = false;
+  saveTzPending = false;
   StorageLock lock;
   if (dbFile) dbFile.close();
   if (storageReady) {
-    for (const char *file : {CONFIG_FILE, CONFIG_TEMP_FILE, DB_FILE, DB_TEMP_FILE, DAMAGED_DB_FILE, OLD_DB_FILE})
+    for (const char *file : {CONFIG_FILE, CONFIG_TEMP_FILE, DB_FILE, DB_TEMP_FILE, DAMAGED_DB_FILE, OLD_DB_FILE, TZ_FILE,
+                             TZ_TEMP_FILE})
       storage.remove(file);
   } else {
     storage.format();
@@ -680,7 +814,7 @@ void sendStatus(AsyncWebServerRequest *request) {
   doc["relays"] = states;
   doc["count"] = relayCount;
   doc["auto_off"] = autoOffArmed && elapsed < AUTO_OFF_MS ? (AUTO_OFF_MS - elapsed) / 1000 : 0;
-  doc["time"] = clockNow.getEpoch();
+  doc["time"] = deviceEpoch();
   doc["time_valid"] = clockValid;
   doc["wifi"] = WiFi.status() == WL_CONNECTED;
   doc["ip"] = WiFi.localIP().toString();
@@ -704,6 +838,7 @@ void sendStatus(AsyncWebServerRequest *request) {
 
 void handleSetRelay(AsyncWebServerRequest *request, bool on) {
   const String &value = request->arg("value");
+  LOG("Set relay %s %s\n", value.c_str(), on ? "on" : "off");
   if (value == "all") {
     for (int i = 0; i < relayCount; i++) setRelay(i, on);
   } else {
@@ -716,12 +851,14 @@ void handleSetRelay(AsyncWebServerRequest *request, bool on) {
 
 void handleGetTime(AsyncWebServerRequest *request) {
   const String &type = request->arg("type");
+  uint32_t epoch = deviceEpoch();
   if (type == "unix") {
-    request->send(200, "application/json", String(clockNow.getEpoch()));
+    request->send(200, "application/json", String(epoch));
   } else if (type == "date") {
+    int year, month, day, hour, minute, second;
+    epochToDateTime(epoch, year, month, day, hour, minute, second);
     char text[32];
-    snprintf(text, sizeof(text), "%d/%d/%d-%d:%d", clockNow.year(), clockNow.month(),
-             clockNow.date(), clockNow.hour(), clockNow.minute());
+    snprintf(text, sizeof(text), "%d/%d/%d-%d:%d", year, month, day, hour, minute);
     request->send(200, "application/json", text);
   } else {
     reply(request, 400, "400: Invalid type");
@@ -738,9 +875,16 @@ void handleSetTime(AsyncWebServerRequest *request) {
   if (ok && request->arg("second").length())
     ok = parseUint(request->arg("second").c_str(), 59, second);
   if (ok && year < 100) year += 2000;
-  if (!ok || !isValidDateTime(year, month, day, hour, minute, second))
+  int16_t tz = TZ_UNKNOWN;
+  const String &tzArg = request->arg("tz");
+  bool tzGiven = tzArg.length() > 0;
+  if (ok && tzGiven) ok = parseTimezone(tzArg.c_str(), tz);
+  uint32_t epoch;
+  if (!ok || !dateTimeToEpoch(year, month, day, hour, minute, second, epoch))
     return reply(request, 400, "400: Invalid date or time");
-  setClockTo = DateTime(year, month, day, hour, minute, second, 1);
+  setClockEpoch = epoch;
+  setClockTz = tz;
+  setClockTzGiven = tzGiven;
   setClockPending = true;
   reply(request, 200, "true");
 }
@@ -754,6 +898,111 @@ void handleCommand(AsyncWebServerRequest *request) {
   else if (action == "get_device_time") handleGetTime(request);
   else if (action == "set_datetime") handleSetTime(request);
   else reply(request, 400, "400: Invalid Request");
+}
+
+bool diagPinAllowed(int pin) {
+  return pin == 0 || pin == 2 || pin == 4 || pin == 5 || pin == 12 || pin == 13 || pin == 14 || pin == 15 || pin == 16;
+}
+
+int parseDiagPin(const String &text, int fallback) {
+  if (!text.length()) return fallback;
+  uint32_t pin;
+  if (!parseUint(text.c_str(), 16, pin) || !diagPinAllowed((int)pin)) return -1;
+  return (int)pin;
+}
+
+// Temporary diagnostics for finding the shift register wiring or power problem.
+void handleDiag(AsyncWebServerRequest *request) {
+  if (!authorize(request)) return;
+  const String &action = request->arg("action");
+  if (action == "read") {
+    static const int pins[] = {0, 2, 3, 4, 5, 12, 13, 14, 15, 16};
+    char json[192];
+    size_t n = snprintf(json, sizeof(json), "{");
+    for (int pin : pins)
+      if (n < sizeof(json) - 1)
+        n += snprintf(json + n, sizeof(json) - n, "%s\"%d\":%d", pin == 0 ? "" : ",", pin, digitalRead(pin));
+    if (n < sizeof(json) - 1) snprintf(json + n, sizeof(json) - n, "}");
+    request->send(200, "application/json", json);
+    return;
+  }
+  if (action == "broadcast") {
+    // Temporary: drives every candidate pin so the shift register fills and latches
+    // without knowing which pin is data, clock or latch.
+    static const int pins[] = {0, 2, 4, 5, 12, 13, 14, 15, 16};
+    bool level = request->arg("level") != "0";
+    diagHold = true;
+    for (int pin : pins) {
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, level ? HIGH : LOW);
+    }
+    delay(5);
+    for (int pass = 0; pass < 3; pass++)
+      for (int pin : pins)
+        for (int k = 0; k < 16; k++) {
+          digitalWrite(pin, level ? LOW : HIGH);
+          delayMicroseconds(2);
+          digitalWrite(pin, level ? HIGH : LOW);
+          delayMicroseconds(2);
+        }
+    reply(request, 200, "true");
+    return;
+  }
+  if (action == "release") {
+    diagHold = false;
+    pinMode(0, INPUT);
+    pinMode(4, INPUT);
+    pinMode(5, INPUT);
+    pinMode(15, INPUT);
+    pinMode(16, INPUT);
+    writeRelays();
+    reply(request, 200, "true");
+    return;
+  }
+  if (action == "setcmp") {
+    // Temporary: correct the saved relay-module count without the setup wizard.
+    uint32_t modules;
+    const String &value = request->arg("value");
+    if (!parseUint(value.c_str(), MAX_MODULES, modules) || modules < 1)
+      return reply(request, 400, "400: Invalid count");
+    configToSave = config;
+    configToSave.cmp = (int)modules;
+    saveConfigAt = millis();
+    saveConfigPending = true;
+    reply(request, 200, "true");
+    return;
+  }
+  if (action == "shift") {
+    int dataPin = parseDiagPin(request->arg("data"), SER_Pin);
+    int latchPin = parseDiagPin(request->arg("latch"), RCLK_Pin);
+    int clockPin = parseDiagPin(request->arg("clock"), SRCLK_Pin);
+    if (dataPin < 0 || latchPin < 0 || clockPin < 0 ||
+        dataPin == latchPin || dataPin == clockPin || latchPin == clockPin)
+      return reply(request, 400, "400: Invalid pin");
+    uint32_t delayUs = 1;
+    if (request->arg("delay_us").length() && !parseUint(request->arg("delay_us").c_str(), 1000, delayUs))
+      return reply(request, 400, "400: Invalid delay");
+    const String &bits = request->arg("bits");
+    if (bits.length() > MAX_RELAYS) return reply(request, 400, "400: Too many bits");
+    diagHold = true;
+    pinMode(dataPin, OUTPUT);
+    pinMode(latchPin, OUTPUT);
+    pinMode(clockPin, OUTPUT);
+    digitalWrite(latchPin, LOW);
+    for (int i = MAX_RELAYS - 1; i >= 0; i--) {
+      bool on = i < (int)bits.length() && bits[i] == '1';
+      digitalWrite(clockPin, LOW);
+      digitalWrite(dataPin, on ? HIGH : LOW);
+      delayMicroseconds(delayUs);
+      digitalWrite(clockPin, HIGH);
+      delayMicroseconds(delayUs);
+    }
+    digitalWrite(latchPin, HIGH);
+    digitalWrite(dataPin, HIGH);
+    reply(request, 200, "true");
+    return;
+  }
+  reply(request, 400, "400: Invalid Request");
 }
 
 String scheduleToJson(unsigned long id, const ScenarioEvent &event) {
@@ -989,6 +1238,7 @@ void startServer() {
   server.on("/configsave", HTTP_POST, handleConfigSave);
   server.on("/networks", HTTP_GET, handleNetworks);
   server.on("/command", HTTP_ANY, handleCommand);
+  server.on("/diag", HTTP_ANY, handleDiag);
   server.on("/db", HTTP_ANY, handleDb);
   server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (authorize(request)) reply(request, 200, String(ESP.getFreeHeap()));
@@ -1109,10 +1359,7 @@ void setup() {
       dbReady ? db.count() : 0UL);
 
   ESP.flashRead(BUILD_ID_ADDRESS, &buildId, sizeof(buildId));
-  Wire.begin();
-  Wire.status();  // frees the bus if the last restart interrupted a reply
-  rtc.begin();
-  readClock();
+  loadClock();
   startWifi();
   startServer();
 }

@@ -6,7 +6,7 @@ Firmware for the Gold Atlas smart home controller: an ESP8266 that switches up t
 | Path | Contents |
 |---|---|
 | `src/`, `include/` | Firmware, a [PlatformIO](https://platformio.org) project |
-| `web/` | Setup page served by the device: a React app, in Persian |
+| `web/` | Setup and control page served by the device: a React app, in Persian |
 | `scripts/` | Used by PlatformIO: building the setup page, updating over Wi-Fi |
 | `tests/` | Tests that run the firmware on a computer, against simulated hardware |
 | `android/` | Android app to control the switches: see [Android app](#android-app) |
@@ -54,7 +54,7 @@ only be updated by cable**.
 
 For your own copy of this project, create a key with `python3 scripts/ota.py keygen`.
 
-## Change the setup page
+## Change the web page
 
 ```sh
 tests/run.sh serve                                     # a simulated device, in one terminal
@@ -77,6 +77,14 @@ Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 
 Shorter presses, and a button stuck for 30 seconds or more, do nothing.
 
+## Control from a browser
+
+After setup, open the device's address in a browser: <http://192.168.2.1> on its
+own Wi-Fi, or the address your router gave it (`ip` in `get_status`). Enter the
+access password, then switch individual relays or all of them and see their
+state. The page also keeps the device's clock in step with the browser, so
+schedules run; schedules themselves are managed from the Android app or the API.
+
 ## Restarts and faults
 
 - **Relays** stay as they are when the device restarts, crashes or is updated. After a
@@ -87,7 +95,9 @@ Shorter presses, and a button stuck for 30 seconds or more, do nothing.
   erases its storage by itself; erasing with the button also repairs it.
 - **Home Wi-Fi** that cannot be reached is tried less and less often, at least every
   5 minutes, as trying disturbs the device's own Wi-Fi.
-- **The clock** needs three readings that agree before schedules run.
+- **The clock** is kept in the controller through restarts and updates, but not power cuts. It
+  syncs from an internet time server (NTP) when the home Wi-Fi has internet, and the app
+  also sets it from the phone. Schedules run only while the clock is valid.
 
 `get_status` tells what has been going on:
 
@@ -99,7 +109,7 @@ Shorter presses, and a button stuck for 30 seconds or more, do nothing.
 | `last_crash` | Details, if there was one |
 | `heap`, `heap_low` | Free memory in bytes, now and at its lowest |
 | `storage_ok` | `false` if schedules cannot be read or saved |
-| `time_valid` | `false` if the clock is not set, or not working |
+| `time_valid` | `false` if the clock is not set (for example until it syncs after a power cut) |
 
 ## API
 
@@ -117,7 +127,12 @@ with a 4xx or 5xx status. `503` means busy: try again. Requests are limited to 4
 | `set_on`, `set_off` | `value`: relay number from 1, or `all` | Switches relays |
 | `get_status` | | JSON: relay states, clock, Wi-Fi, free memory |
 | `get_device_time` | `type`: `unix` or `date` | Time, or `year/month/day-hour:minute` |
-| `set_datetime` | `year` `month` `day` `hour` `minute` `second` | Sets the clock |
+| `set_datetime` | `year` `month` `day` `hour` `minute` `second`, optional `tz` | Sets the clock (local time) |
+
+The device clock is local wall-clock time, reported as a Unix time as if it were UTC (see
+`DeviceTime` in the app). `tz` is the offset from UTC in minutes east, from `-720` to `840`
+(for example `210` for Iran, `-300` for New York). It is saved so NTP can turn UTC into local
+time; NTP sync only works once a time zone is known.
 
 Relay 8 switches itself off 5 minutes after being switched on in any way.
 
@@ -157,8 +172,9 @@ schedule may be given the same `id`.
 ## Android app
 
 `android/` is an app for phones on the same Wi-Fi as the controllers. It switches relays, runs scenes, takes voice
-commands, sets off-timers and schedules (kept by the controller), and sets the controller's clock. Switch names, rooms
-and scenes are kept on the phone; access passwords stay out of its backups.
+commands, sets off-timers and schedules (kept by the controller), and sets the controller's clock (with its time
+zone) automatically when the clock is not set or is off. Switch names, rooms and scenes are kept on the phone;
+access passwords stay out of its backups.
 
 Needs Android Studio, or a JDK 17+ and the Android SDK:
 

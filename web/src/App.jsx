@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isConfigured } from './api.js';
+import Controller from './Controller.jsx';
 import Message from './Message.jsx';
 import Wizard from './Wizard.jsx';
 
@@ -36,9 +37,7 @@ export default function App() {
     <main>
       {view === 'loading' && <p role="status">در حال اتصال به دستگاه…</p>}
       {view === 'wizard' && <Wizard onSaved={handleSaved} />}
-      {view === 'configured' && (
-        <Message title="دستگاه تنظیم شده است">برای کنترل دستگاه از برنامه موبایل استفاده کنید.</Message>
-      )}
+      {view === 'configured' && <Controller />}
       {view === 'saved' && (
         <Message title="تنظیمات ذخیره شد">
           دستگاه در حال راه‌اندازی مجدد است. سپس به وای فای «<bdi className="typed">{networkName}</bdi>» متصل شوید.

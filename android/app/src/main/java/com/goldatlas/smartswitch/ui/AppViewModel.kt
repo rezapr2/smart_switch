@@ -148,10 +148,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshStatus(controllerId: String) {
         try {
             val status = onController(controllerId) { client.status(it) }
-            setLive(controllerId) { it.copy(status = status, statusAt = SystemClock.elapsedRealtime(), error = null) }
+            val localNow = LocalDateTime.now()
+            val statusAt = SystemClock.elapsedRealtime()
+            setLive(controllerId) { it.copy(status = status, statusAt = statusAt, error = null) }
             val controller = home.value.controller(controllerId)
             if (controller != null && status.count > 0 && status.count != controller.relayCount) {
                 updateHome { it.withRelayCount(controllerId, status.count) }
+            }
+            if (DeviceTime.needsSync(status.timeValid, status.time, localNow)) {
+                try {
+                    onController(controllerId) { client.setClock(it, localNow) }
+                    // Show the corrected clock at once instead of waiting for the next poll.
+                    setLive(controllerId) { l ->
+                        l.copy(
+                            status = l.status?.copy(time = DeviceTime.fromLocal(localNow), timeValid = true),
+                            statusAt = statusAt,
+                        )
+                    }
+                } catch (_: DeviceException) {
+                    // Transient failure: the next poll tries again.
+                }
             }
         } catch (e: DeviceException) {
             setLive(controllerId) { it.copy(error = e.reason) }
@@ -308,8 +324,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncClock(controllerId: String) {
         viewModelScope.launch {
+            val localNow = LocalDateTime.now()
             try {
-                onController(controllerId) { client.setClock(it, LocalDateTime.now()) }
+                onController(controllerId) { client.setClock(it, localNow) }
+                setLive(controllerId) { l ->
+                    l.copy(
+                        status = l.status?.copy(time = DeviceTime.fromLocal(localNow), timeValid = true),
+                        statusAt = SystemClock.elapsedRealtime(),
+                    )
+                }
                 send(UiMessage(R.string.message_clock_set))
             } catch (e: DeviceException) {
                 send(reasonMessage(e.reason))
@@ -371,6 +394,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (status != null) {
             setLive(controllerId) { it.copy(status = status, statusAt = SystemClock.elapsedRealtime(), error = null) }
+            if (DeviceTime.needsSync(status.timeValid, status.time, LocalDateTime.now())) {
+                viewModelScope.launch { refreshStatus(controllerId) }
+            }
         } else {
             viewModelScope.launch { refreshStatus(controllerId) }
         }

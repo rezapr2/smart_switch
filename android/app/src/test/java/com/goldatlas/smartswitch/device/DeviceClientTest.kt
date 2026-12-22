@@ -128,9 +128,14 @@ class DeviceClientTest {
 
     @Test
     fun setsClock() = runBlocking {
-        client.setClock(endpoint, LocalDateTime.of(2027, 3, 5, 7, 4, 9))
+        client.setClock(endpoint, LocalDateTime.of(2027, 3, 5, 7, 4, 9), timezoneMinutes = 210)
         val r = requests.last()
-        assertEquals(listOf("2027", "3", "5", "7", "4", "9"), listOf("year", "month", "day", "hour", "minute", "second").map { r[it] })
+        assertEquals(
+            listOf("2027", "3", "5", "7", "4", "9", "210"),
+            listOf("year", "month", "day", "hour", "minute", "second", "tz").map { r[it] },
+        )
+        client.setClock(endpoint, LocalDateTime.of(2027, 3, 5, 7, 4, 9), timezoneMinutes = -300)
+        assertEquals("-300", requests.last()["tz"])
     }
 
     @Test

@@ -57,11 +57,81 @@ inline bool isValidHhmm(uint32_t hhmm) { return hhmm / 100 < 24 && hhmm % 100 < 
 
 inline bool isValidDateTime(int year, int month, int day, int hour, int minute, int second) {
   static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-  // The lower bound also rejects a clock that lost power and fell back to 2000.
+  // The lower bound also rejects a device whose clock was never set.
   if (year < 2020 || year > 2099 || month < 1 || month > 12) return false;
   int limit = days[month - 1] + ((month == 2 && year % 4 == 0) ? 1 : 0);
   return day >= 1 && day <= limit && hour >= 0 && hour < 24 && minute >= 0 && minute < 60 &&
          second >= 0 && second < 60;
+}
+
+// The device clock is local wall-clock time, counted as if it were UTC. These convert between it and
+// calendar fields (see DeviceTime on the phone).
+
+constexpr uint32_t EPOCH_MIN = 1577836800;  // 2020-01-01 00:00:00
+constexpr uint32_t EPOCH_MAX = 4102444799;  // 2099-12-31 23:59:59
+
+inline bool isValidEpoch(uint32_t epoch) { return epoch >= EPOCH_MIN && epoch <= EPOCH_MAX; }
+
+inline int64_t daysFromCivil(int year, int month, int day) {
+  int y = year - (month <= 2);
+  int64_t era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+inline void civilFromDays(int64_t days, int &year, int &month, int &day) {
+  days += 719468;
+  int64_t era = (days >= 0 ? days : days - 146096) / 146097;
+  unsigned doe = (unsigned)(days - era * 146097);
+  unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  int y = (int)yoe + (int)(era * 400);
+  unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  unsigned mp = (5 * doy + 2) / 153;
+  day = (int)(doy - (153 * mp + 2) / 5 + 1);
+  month = (int)(mp + (mp < 10 ? 3 : -9));
+  year = y + (month <= 2);
+}
+
+// Returns false if the fields are not a valid date in the device's range.
+inline bool dateTimeToEpoch(int year, int month, int day, int hour, int minute, int second,
+                            uint32_t &out) {
+  if (!isValidDateTime(year, month, day, hour, minute, second)) return false;
+  out = (uint32_t)(daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second);
+  return true;
+}
+
+inline void epochToDateTime(uint32_t epoch, int &year, int &month, int &day, int &hour,
+                            int &minute, int &second) {
+  int64_t days = epoch / 86400;
+  uint32_t secs = epoch % 86400;
+  civilFromDays(days, year, month, day);
+  hour = (int)(secs / 3600);
+  minute = (int)(secs / 60 % 60);
+  second = (int)(secs % 60);
+}
+
+// Time of day as HHMM (07:05 is 705), for schedules.
+inline uint32_t epochToHhmm(uint32_t epoch) {
+  uint32_t secs = epoch % 86400;
+  return (secs / 3600) * 100 + (secs % 3600) / 60;
+}
+
+// Time zone offset from UTC in minutes, east positive: 210 for Iran, -300 for New York. No sign means
+// east; the range covers UTC-12:00 to UTC+14:00.
+constexpr int16_t TZ_UNKNOWN = 0x7fff;
+constexpr int16_t TZ_MIN = -720;
+constexpr int16_t TZ_MAX = 840;
+
+inline bool parseTimezone(const char *s, int16_t &out) {
+  if (!s || !*s) return false;
+  bool negative = *s == '-';
+  uint32_t minutes;
+  if (!parseUint(negative ? s + 1 : s, (uint32_t)TZ_MAX, minutes)) return false;
+  if (negative && minutes > (uint32_t)-TZ_MIN) return false;
+  out = (int16_t)(negative ? -(int32_t)minutes : (int32_t)minutes);
+  return true;
 }
 
 // Builds a schedule from request text. Returns false if any field is invalid.
@@ -171,6 +241,30 @@ inline bool isIntact(const RestartState &s) {
 // Reset reasons, as reported by the ESP8266.
 constexpr uint32_t RESET_HARDWARE_WATCHDOG = 1, RESET_SOFTWARE_WATCHDOG = 3, RESET_RESTART = 4;
 
+// Restarts after which the RTC memory is known to hold what was last written to it (not a power cut).
+inline bool keepsRtc(uint32_t reason) {
+  return reason == RESET_RESTART ||
+         (reason >= RESET_HARDWARE_WATCHDOG && reason <= RESET_SOFTWARE_WATCHDOG);
+}
+
+// The device clock, kept in RTC memory across restarts and OTA updates. A power cut loses it.
+struct ClockState {
+  uint32_t magic;
+  uint32_t epoch;  // local wall-clock time, counted as if UTC
+  int32_t tz;      // minutes east of UTC, or TZ_UNKNOWN
+  uint32_t check;
+};
+constexpr uint32_t CLOCK_MAGIC = 0x434C4B31;  // change along with the struct
+
+inline void sealClock(ClockState &c) {
+  c.magic = CLOCK_MAGIC;
+  c.check = checksum(&c, offsetof(ClockState, check));
+}
+
+inline bool isClockIntact(const ClockState &c) {
+  return c.magic == CLOCK_MAGIC && c.check == checksum(&c, offsetof(ClockState, check));
+}
+
 // Updates the state for a start with the given cause. Returns whether to put the
 // relays back as they were: not after a power cut, and not if the device keeps
 // crashing, as switching them might be the reason.
@@ -190,46 +284,6 @@ inline bool resume(RestartState &s, uint32_t reason, uint32_t cause, uint32_t ad
   }
   return s.recentCrashes < MAX_RECENT_CRASHES;
 }
-
-// Decides whether to believe the clock chip. Electrical noise can garble a
-// reading, so only believes one that agrees with the two before it.
-class ClockFilter {
- public:
-  // `epoch` is ignored unless the reading is `plausible`.
-  bool add(bool plausible, uint32_t epoch, uint32_t now) {
-    if (!plausible) {
-      matches = 0;
-      return false;
-    }
-    uint32_t elapsed = (now - anchorTime) / 1000;
-    int64_t error = (int64_t)epoch - anchorEpoch - elapsed;
-    int64_t tolerance = 2 + elapsed / 1000;
-    if (matches > 0 && error >= -tolerance && error <= tolerance) {
-      if (matches < NEEDED) matches++;
-      if (elapsed > 3600 && isTrusted()) setAnchor(epoch, now);
-    } else {
-      matches = 1;
-      setAnchor(epoch, now);
-    }
-    return isTrusted();
-  }
-
-  // The clock has just been set to this.
-  void trust(uint32_t epoch, uint32_t now) {
-    matches = NEEDED;
-    setAnchor(epoch, now);
-  }
-
- private:
-  static constexpr int NEEDED = 3;
-  bool isTrusted() const { return matches >= NEEDED; }
-  void setAnchor(uint32_t epoch, uint32_t now) {
-    anchorEpoch = epoch;
-    anchorTime = now;
-  }
-  int matches = 0;
-  uint32_t anchorEpoch = 0, anchorTime = 0;
-};
 
 // Decides when to try joining the home Wi-Fi. Each attempt disturbs the device's
 // own Wi-Fi, which shares the radio, so failed ones are followed by longer pauses.

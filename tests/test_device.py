@@ -1,4 +1,5 @@
 """End-to-end tests: drives the simulated device (see sim/) over HTTP."""
+import datetime
 import gzip
 import http.client
 import json
@@ -110,9 +111,22 @@ class DeviceTest(unittest.TestCase):
             self.sim(skip=1000)
             time.sleep(0.02)
 
-    def clock(self, text):
-        self.sim(clock=text if "-" in text else "2027-03-05 " + text)
-        self.pass_time(4)  # it takes a few readings to be believed
+    def clock(self, text, tz=210):
+        """Sets the device clock from the phone, as the app does."""
+        date, time_ = text.split(" ") if "-" in text else ("2027-03-05", text)
+        year, month, day = map(int, date.split("-"))
+        hour, minute, second = map(int, time_.split(":"))
+        self.assertEqual(
+            self.command("set_datetime", year=year, month=month, day=day, hour=hour, minute=minute,
+                         second=second, tz=tz),
+            (200, "true"),
+        )
+        expected = datetime.datetime(year, month, day, hour, minute, second,
+                                     tzinfo=datetime.timezone.utc).timestamp()
+        self.wait(lambda: self.status()["time_valid"] and abs(self.device_unix() - expected) <= 2)
+
+    def device_unix(self):
+        return int(self.command("get_device_time", type="unix")[1])
 
     def outputs(self, count=8):
         """The state of the relays once they have all been switched."""
@@ -335,16 +349,83 @@ class DeviceTest(unittest.TestCase):
 
     # -- clock
 
-    def test_clock(self):
+    def test_clock_can_be_set_from_phone(self):
         self.boot_configured()
         self.assertFalse(self.status()["time_valid"])
-        self.assertEqual(self.command("set_datetime", year=2027, month=3, day=5, hour=7, minute=4, second=9), (200, "true"))
+        self.assertEqual(self.command("set_datetime", year=2027, month=3, day=5, hour=7, minute=4, second=9, tz=210), (200, "true"))
         self.wait(lambda: self.status()["time_valid"])
         self.assertEqual(self.command("get_device_time", type="date"), (200, "2027/3/5-7:4"))
-        self.assertAlmostEqual(int(self.command("get_device_time", type="unix")[1]), 1804230249, delta=3)
-        for bad in ({"month": 13}, {"day": 31, "month": 2}, {"hour": 24}, {"minute": "x"}, {"year": ""}):
+        self.assertAlmostEqual(self.device_unix(), 1804230249, delta=3)
+        self.assertAlmostEqual(self.status()["time"], 1804230249, delta=3)
+        # Without a time zone it still sets the clock (older apps do not send one).
+        self.assertEqual(self.command("set_datetime", year=2027, month=3, day=5, hour=7, minute=4, second=9), (200, "true"))
+        self.wait(lambda: abs(self.device_unix() - 1804230249) <= 3)
+        for bad in ({"month": 13}, {"day": 31, "month": 2}, {"hour": 24}, {"minute": "x"}, {"year": ""},
+                    {"year": 2000}, {"year": 2100}, {"tz": 841}, {"tz": -721}, {"tz": "x"}):
             args = {"year": 2027, "month": 3, "day": 5, "hour": 7, "minute": 4, **bad}
             self.assertEqual(self.command("set_datetime", **args)[0], 400, bad)
+        self.assertAlmostEqual(self.device_unix(), 1804230249, delta=3)
+
+    def test_clock_runs_on_after_being_set(self):
+        self.boot_configured()
+        self.clock("06:00:00")
+        before = self.device_unix()
+        self.sim(skip=30000)
+        time.sleep(0.05)
+        self.assertAlmostEqual(self.device_unix() - before, 30, delta=2)
+
+    def test_clock_survives_restarts_but_not_a_power_cut(self):
+        self.boot_configured()
+        self.clock("06:00:00")
+        before = self.device_unix()
+        for restart in (self.restart, self.crash):
+            restart()
+            self.assertTrue(self.status()["time_valid"])
+            self.assertAlmostEqual(self.device_unix(), before, delta=3)
+        self.power_off()
+        self.boot()
+        self.assertFalse(self.status()["time_valid"])
+        self.assertEqual(self.status()["time"], 0)
+        self.assertEqual(self.command("get_device_time", type="unix"), (200, "0"))
+
+    def test_ntp_sets_the_clock_using_the_saved_time_zone(self):
+        self.boot_configured(wnm="Router", wnp="password2")
+        self.clock("06:00:00")
+        self.wait(lambda: self.read_file("_system_tz.txt") == "210")
+        self.power_off()
+        self.boot()
+        self.assertFalse(self.status()["time_valid"])
+        # 03:34:09 UTC is 07:04:09 at UTC+03:30.
+        self.sim(router=1, ntp="2027-03-05 03:34:09")
+        self.wait(lambda: self.status()["wifi"] and self.status()["time_valid"])
+        self.assertEqual(self.command("get_device_time", type="date"), (200, "2027/3/5-7:4"))
+        self.assertAlmostEqual(self.device_unix(), 1804230249, delta=3)
+        state = self.sim()
+        self.assertGreaterEqual(state["ntp_calls"], 1)
+        self.assertEqual(state["ntp_tz"], "UTC0")
+        self.assertEqual(len(state["ntp_servers"].split()), 3)
+        self.assertIn("ntp.day.ir", state["ntp_servers"].split())
+
+    def test_ntp_waits_for_a_time_zone(self):
+        self.boot_configured(wnm="Router", wnp="password2")
+        self.sim(router=1, ntp="2027-03-05 03:34:09")
+        self.wait(lambda: self.status()["wifi"])
+        self.pass_time(3)
+        self.assertFalse(self.status()["time_valid"])
+        self.assertGreaterEqual(self.sim()["ntp_calls"], 1)
+
+    def test_ntp_corrects_the_clock_and_ignores_implausible_time(self):
+        self.boot_configured(wnm="Router", wnp="password2")
+        self.clock("06:00:00")
+        self.sim(router=1, ntp="2000-01-01 07:00:00")  # outside the supported range
+        self.wait(lambda: self.status()["wifi"])
+        self.pass_time(4)
+        self.assertTrue(self.status()["time_valid"])
+        self.assertRegex(self.command("get_device_time", type="date")[1], "^2027/3/5-6:0")
+        self.sim(ntp="2027-03-05 04:00:00")  # 07:30 local
+        target = datetime.datetime(2027, 3, 5, 7, 30, tzinfo=datetime.timezone.utc).timestamp()
+        self.wait(lambda: self.status()["time_valid"] and abs(self.device_unix() - target) <= 2)
+        self.assertEqual(self.command("get_device_time", type="date"), (200, "2027/3/5-7:30"))
 
     # -- schedules
 
@@ -401,29 +482,17 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.outputs(), "11100000")
         self.assertEqual([s["rl"] for s in self.schedules()], ["xxx1"])
 
-    def test_no_schedule_runs_while_the_clock_is_wrong(self):
+    def test_no_schedule_runs_while_the_clock_is_not_set(self):
         self.boot_configured()
         self.clock("06:00:00")
         self.add(700, "1")
-        self.clock("2000-01-01 07:00:00")
-        self.assertEqual(self.outputs(), "00000000")
-        self.pass_time(10)
+        self.power_off()
+        self.boot()
         self.assertFalse(self.status()["time_valid"])
-
-    def test_bad_clock_readings_do_not_run_schedules(self):
-        self.boot_configured()
-        self.clock("06:00:00")
-        for i in range(3):
-            self.add(1900000000 + i, "1", tp=1)  # in 2030
-        self.add(700, "x1")
-        for bad in ("2067-03-05 06:00:00", "2027-03-05 07:00:00", "2031-01-01 07:00:00", "2099-12-31 23:59:59"):
-            self.sim(bad_clock=bad)
-            self.pass_time(6)
-            self.assertEqual((len(self.schedules()), self.outputs()), (4, "00000000"), bad)
-            self.assertTrue(self.status()["time_valid"])
-            self.assertRegex(self.command("get_device_time", type="date")[1], "^2027/3/5-6:")
-        self.clock("07:00:00")  # still works
-        self.assertEqual(self.outputs(), "01000000")
+        self.pass_time(3)
+        self.assertEqual(self.outputs(), "00000000")
+        self.clock("07:00:00")
+        self.assertEqual(self.outputs(), "10000000")
 
     def test_schedule_list_update_and_delete(self):
         self.boot_configured()
@@ -468,6 +537,13 @@ class DeviceTest(unittest.TestCase):
     def write_file(self, name, content):
         with open(os.path.join(self.dir, name), "wb") as f:
             f.write(content)
+
+    def read_file(self, name):
+        try:
+            with open(os.path.join(self.dir, name)) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
 
     def power_off(self):
         self.process.kill()
@@ -594,7 +670,7 @@ class DeviceTest(unittest.TestCase):
                         self.db("deleteOneRecord", id=1)
                     else:
                         self.command("set_on", value=1 + i % 8)
-                        self.sim(clock="2027-03-05 07:00:00" if i % 10 == 0 else "", skip=1000)
+                        self.sim(skip=1000)
                 except Exception as e:
                     failures.append(repr(e))
 
@@ -679,7 +755,8 @@ class DeviceTest(unittest.TestCase):
     def test_setup_page_is_served(self):
         self.boot()
         self.assertEqual(self.request("/nothing")[0], 404)
-        for path, expected in (("/", b'id="root"'), ("/app.js", b"configsave"), ("/index.css", b"@font-face")):
+        for path, expected in (("/", b'id="root"'), ("/app.js", b"configsave"), ("/app.js", b"set_datetime"),
+                               ("/index.css", b"@font-face")):
             connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
             connection.request("GET", path)
             response = connection.getresponse()

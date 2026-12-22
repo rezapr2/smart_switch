@@ -77,6 +77,6 @@ export default defineConfig({
     },
   },
   server: {
-    proxy: { '/config': device, '/configsave': device, '/networks': device },
+    proxy: { '/config': device, '/configsave': device, '/networks': device, '/command': device },
   },
 });

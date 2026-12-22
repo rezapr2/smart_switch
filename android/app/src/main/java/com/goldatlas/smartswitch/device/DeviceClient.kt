@@ -67,7 +67,11 @@ class DeviceClient(
     suspend fun setAll(endpoint: Endpoint, on: Boolean) =
         expectTrue(post(endpoint, "/command", "action" to onOff(on), "value" to "all"))
 
-    suspend fun setClock(endpoint: Endpoint, time: LocalDateTime) = expectTrue(
+    suspend fun setClock(
+        endpoint: Endpoint,
+        time: LocalDateTime,
+        timezoneMinutes: Int = DeviceTime.timezoneOffsetMinutes(time),
+    ) = expectTrue(
         post(
             endpoint, "/command",
             "action" to "set_datetime",
@@ -77,6 +81,7 @@ class DeviceClient(
             "hour" to time.hour.toString(),
             "minute" to time.minute.toString(),
             "second" to time.second.toString(),
+            "tz" to timezoneMinutes.toString(),
         ),
     )
 
