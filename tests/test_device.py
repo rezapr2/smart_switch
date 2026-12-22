@@ -759,6 +759,7 @@ class DeviceTest(Device):
         state = self.sim()
         self.assertEqual((state["ap"], state["ap_password"], state["sta"]), ("Home", "password1", "Router"))
         self.assertEqual(self.status()["count"], 16)
+        self.assertIs(self.status()["modules"], True)  # setup asks how many
 
     def test_setup_page_is_served(self):
         self.boot()
@@ -1154,6 +1155,7 @@ class TouchPanelTest(Device):
     def test_four_relays_whatever_the_module_setting(self):
         self.boot_configured(cmp=4)  # 32 relays on other boards
         self.assertEqual((self.status()["count"], self.status()["relays"]), (4, "0000"))
+        self.assertIs(self.status()["modules"], False)  # so setup does not ask
         self.assertEqual(self.command("set_on", value="5")[0], 400)
         self.assertEqual(self.outputs(64), "00000000" "10101010" + "0" * 48)  # every pad white
 

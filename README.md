@@ -56,7 +56,8 @@ meant for it, but cannot undo one that does not work: that takes a cable.
 Devices only accept firmware signed with the private key that matches
 `include/ota_key.h`. It is read from `~/.smart_switch/ota_private.pem`, or the file named
 by `SMART_SWITCH_SIGNING_KEY`. Keep it secret, and **back it up: without it, devices can
-only be updated by cable**.
+only be updated by cable**. Signing needs `openssl`; on Windows the one that comes with Git
+for Windows is used.
 
 For your own copy of this project, create a key with `python3 scripts/ota.py keygen`.
 
@@ -74,7 +75,7 @@ Without `DEVICE`, the page uses a real device at `192.168.2.1`.
 1. Connect to the open Wi-Fi network `GoldAtlas_…` and open <http://192.168.2.1>.
 2. Choose the device's own Wi-Fi name and password, the home Wi-Fi (optional;
    pick it from the list, or type the name of a hidden one), the total number of relay modules
-   (the touch panel ignores it), and an access password.
+   (not asked on the touch panel), and an access password.
 
 **Button:**
 
@@ -133,7 +134,7 @@ with a 4xx or 5xx status. `503` means busy: try again. Requests are limited to 4
 | `action` | Parameters | Result |
 |---|---|---|
 | `set_on`, `set_off` | `value`: relay number from 1, or `all` | Switches relays |
-| `get_status` | | JSON: relay states, clock, Wi-Fi, free memory |
+| `get_status` | | JSON: relay states, clock, Wi-Fi, free memory; `modules` is false where the number of relays is fixed (the touch panel) |
 | `get_device_time` | `type`: `unix` or `date` | Time, or `year/month/day-hour:minute` |
 | `set_datetime` | `year` `month` `day` `hour` `minute` `second`, optional `tz` | Sets the clock (local time) |
 

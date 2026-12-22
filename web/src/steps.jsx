@@ -3,7 +3,8 @@ import Field from './Field.jsx';
 import { MAX_MODULES } from './config.js';
 
 // Each step gets `bind(name)`, which connects an input to a setting, along with
-// all the current `values`, and the `search` for Wi-Fi networks.
+// all the current `values`, the `search` for Wi-Fi networks, and whether the
+// device has relay `modules` to count.
 
 function Welcome({ bind }) {
   return (
@@ -70,14 +71,16 @@ function Modem({ bind, values, setValue, search }) {
   );
 }
 
-function Device({ bind, values, setValue }) {
+function Device({ bind, values, setValue, modules }) {
   return (
     <>
-      <Field as="select" label="تعداد کل ماژول‌های رله (هر ماژول ۸ کانال)" {...bind('cmp')}>
-        {Array.from({ length: MAX_MODULES }, (_, i) => (
-          <option key={i}>{i + 1}</option>
-        ))}
-      </Field>
+      {modules && (
+        <Field as="select" label="تعداد کل ماژول‌های رله (هر ماژول ۸ کانال)" {...bind('cmp')}>
+          {Array.from({ length: MAX_MODULES }, (_, i) => (
+            <option key={i}>{i + 1}</option>
+          ))}
+        </Field>
+      )}
       <Field
         label="رمز دسترسی برنامه (حداقل ۸ حرف)"
         hint="بدون این رمز، هیچ برنامه‌ای نمی‌تواند رله‌ها را کنترل کند."
@@ -95,7 +98,7 @@ function Device({ bind, values, setValue }) {
   );
 }
 
-function Confirm({ values }) {
+function Confirm({ values, modules }) {
   return (
     <>
       <p>پس از تأیید، دستگاه با تنظیمات زیر راه‌اندازی می‌شود.</p>
@@ -104,8 +107,12 @@ function Confirm({ values }) {
         <dd><bdi className="typed">{values.anm}</bdi></dd>
         <dt>مودم</dt>
         <dd>{values.wnm ? <bdi className="typed">{values.wnm}</bdi> : 'تنظیم نشده'}</dd>
-        <dt>تعداد ماژول‌های رله</dt>
-        <dd>{values.cmp}</dd>
+        {modules && (
+          <>
+            <dt>تعداد ماژول‌های رله</dt>
+            <dd>{values.cmp}</dd>
+          </>
+        )}
         <dt>رمز دسترسی</dt>
         <dd>{values.open ? 'غیرفعال (ناامن)' : 'فعال'}</dd>
       </dl>

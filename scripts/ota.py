@@ -14,6 +14,7 @@ import getpass
 import http.client
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -32,18 +33,36 @@ class Failure(Exception):
     pass
 
 
+def find_openssl():
+    """The openssl program. On Windows only a real .exe will do (Python cannot start
+    a batch file by name, and some programs put an openssl.cmd of their own on the
+    PATH), so failing one on the PATH, the copy that comes with Git is used."""
+    if os.name != "nt":
+        return shutil.which("openssl")
+    found = shutil.which("openssl.exe")
+    git = shutil.which("git")
+    folder = os.path.dirname(git) if git else os.path.join(os.environ.get("ProgramFiles", ""), "Git", "cmd")
+    while not found and os.path.dirname(folder) != folder:
+        candidate = os.path.join(folder, "usr", "bin", "openssl.exe")
+        if os.path.isfile(candidate):
+            found = candidate
+        folder = os.path.dirname(folder)
+    return found
+
+
 def openssl(*args, data=None):
-    try:
-        result = subprocess.run(["openssl", *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except FileNotFoundError:
-        raise Failure("This needs the openssl command")
+    program = find_openssl()
+    if not program:
+        raise Failure("This needs the openssl command (on Windows, installing Git for Windows provides it)")
+    result = subprocess.run([program, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise Failure("openssl: " + result.stderr.decode(errors="replace").strip())
     return result.stdout
 
 
 def public_key():
-    return openssl("rsa", "-in", PRIVATE_KEY, "-pubout").decode().strip()
+    # As in include/ota_key.h: the openssl of Windows ends lines with \r\n.
+    return openssl("rsa", "-in", PRIVATE_KEY, "-pubout").decode().replace("\r\n", "\n").strip()
 
 
 def keygen():
@@ -54,7 +73,7 @@ def keygen():
     os.makedirs(os.path.dirname(PRIVATE_KEY), mode=0o700, exist_ok=True)
     with os.fdopen(os.open(PRIVATE_KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
         f.write(key)
-    with open(PUBLIC_KEY_HEADER, "w") as f:
+    with open(PUBLIC_KEY_HEADER, "w", newline="\n") as f:  # as openssl writes the key: see load_firmware
         f.write("// Devices accept updates signed with the private half of this key.\n"
                 "// Written by scripts/ota.py keygen.\n"
                 "#pragma once\n#include <Arduino.h>\n\n"

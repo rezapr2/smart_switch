@@ -405,3 +405,31 @@ be checked from outside: a touch that reaches GPIO0 switches relay 4 (`get_statu
 
 Next: pad 4 waits on the hardware check above (no firmware change needed once GPIO0 goes low on
 touch). Then: drop the module question from the setup page for the panel, verify black-board pins.
+
+### Setup page and Wi-Fi updates
+
+* **Setup page:** `get_status` has `"modules"` (false on the touch panel); the wizard asks for
+  the module count only when it is not false (`hasModules()` in `web/src/api.js`, tested in
+  `api.test.js`; web tests 11/11 pass).
+* **Wi-Fi updates were broken three ways**, all fixed or worked around:
+  1. The private key for the committed `include/ota_key.h` was lost (searched the disks and
+     git history). A new pair was made with `ota.py keygen`: private key at
+     `C:\Users\rezap\.smart_switch\ota_private.pem` (back it up), new public key in
+     `include/ota_key.h`. Devices built with the old key take updates by cable only.
+  2. `ota.py` ran `openssl` by name: from PowerShell Python cannot start it, and the PATH has
+     `D:\ServBay\bin\openssl.cmd`, a ServBay script that is not OpenSSL and waits for a key
+     press. `find_openssl()` now takes a real `openssl.exe`, else Git for Windows' copy.
+  3. Git's native `openssl.exe` writes CRLF, so the "firmware built for another key" check
+     failed from Git Bash; `keygen` also wrote the header with CRLF. Both normalised to LF.
+* Checked: both builds embed the new key and their signatures verify; `pio run -e ota -t upload`
+  from PowerShell uploaded fully to the panel, which refused it only for its old key
+  ("Signature verification failed") and kept running `f3844ae4`.
+
+| Env | Build ID | SHA-256 |
+|---|---|---|
+| `standard` | `a3096a63` | `f49d99811e8a6b131129f3d2bafb379d880c8d7f236e2dd30a33f25f8d86a50a` — new key, no `/diag`, setup page change; **needs one last USB flash, then a power cycle** |
+| `black` | `605353c4` | `8029801e647178d98d8eacaa06864820f535a4ef7eecaf26f02844d2e6a91914` |
+
+After that flash, test a real Wi-Fi update by re-sending the same image (the CLI skips an
+identical build, so call `ota.sign` + `Device.request` directly), then use
+`pio run -e ota -t upload --upload-port 192.168.100.123` for every later change.

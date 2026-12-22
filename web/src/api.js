@@ -6,6 +6,17 @@ export async function isConfigured() {
   return (await response.text()).trim() === '1';
 }
 
+// Whether the device's relays come in modules, so that setup asks how many. The
+// touch panel has a fixed number. Assumes modules if the device does not say.
+export async function hasModules() {
+  try {
+    const response = await fetch('command?action=get_status', { cache: 'no-store' });
+    return !response.ok || (await response.json()).modules !== false;
+  } catch {
+    return true;
+  }
+}
+
 const POLL_MS = 1000;
 const SEARCH_LIMIT_MS = 20000;
 

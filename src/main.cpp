@@ -846,6 +846,7 @@ void sendStatus(AsyncWebServerRequest *request) {
   JsonDocument doc;
   doc["relays"] = states;
   doc["count"] = relayCount;
+  doc["modules"] = !TOUCH_PANEL;  // whether the count comes from the module setting (cmp)
   doc["auto_off"] = autoOffArmed && elapsed < AUTO_OFF_MS ? (AUTO_OFF_MS - elapsed) / 1000 : 0;
   doc["time"] = deviceEpoch();
   doc["time_valid"] = clockValid;

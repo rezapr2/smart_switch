@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { saveConfig } from './api.js';
+import { hasModules, saveConfig } from './api.js';
 import { INITIAL_VALUES, validate } from './config.js';
 import { STEPS } from './steps.jsx';
 import { useNetworks } from './useNetworks.js';
@@ -11,6 +11,15 @@ export default function Wizard({ onSaved }) {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const search = useNetworks(); // from the start, to have them by the time they are needed
+  const [modules, setModules] = useState(true);
+
+  useEffect(() => {
+    let stopped = false;
+    hasModules().then((found) => stopped || setModules(found));
+    return () => {
+      stopped = true;
+    };
+  }, []);
 
   const form = useRef(null);
   const heading = useRef(null);
@@ -90,7 +99,7 @@ export default function Wizard({ onSaved }) {
       <p className="position">{`مرحله ${(step + 1).toLocaleString('fa')} از ${STEPS.length.toLocaleString('fa')}`}</p>
       <h1 ref={heading} tabIndex={-1}>{title}</h1>
 
-      <Content bind={bind} values={values} setValue={setValue} search={search} />
+      <Content bind={bind} values={values} setValue={setValue} search={search} modules={modules} />
 
       {failed && <p className="error" role="alert">ذخیره تنظیمات انجام نشد. اتصال به دستگاه را بررسی و دوباره تلاش کنید.</p>}
       <button disabled={saving}>{saving ? 'در حال ذخیره…' : isLast ? 'تأیید' : 'ادامه'}</button>
