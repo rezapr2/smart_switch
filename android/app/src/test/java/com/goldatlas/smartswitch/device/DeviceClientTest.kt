@@ -22,6 +22,9 @@ class DeviceClientTest {
     private val keys = CopyOnWriteArrayList<String?>()
     private var busyReplies = 0
     private var password = "secret"
+    /** Null: firmware from before chip IDs. */
+    private var chipId: Long? = 123456
+    private val chipIds = CopyOnWriteArrayList<String?>()
     private val client = DeviceClient(busyDelayMs = 1)
     private val address get() = "127.0.0.1:${server.address.port}"
 
@@ -36,13 +39,20 @@ class DeviceClientTest {
             }
             requests += form + ("path" to ex.requestURI.path)
             keys += ex.requestHeaders.getFirst("X-Access-Key")
+            val meant = ex.requestHeaders.getFirst("X-Chip-Id")
+            chipIds += meant
+            val chip = chipId?.let { ""","chip_id":$it""" }.orEmpty()
             val (code, reply) = when {
-                ex.requestURI.path == "/config" -> 200 to "1"
+                ex.requestURI.path == "/config" -> {
+                    chipId?.let { ex.responseHeaders.add("X-Chip-Id", it.toString()) }
+                    200 to "1"
+                }
+                chipId != null && meant != null && meant != chipId.toString() -> 412 to "412: Another device"
                 password.isNotEmpty() && ex.requestHeaders.getFirst("X-Access-Key") != password ->
                     401 to "401: Access password required"
                 busyReplies > 0 -> { busyReplies--; 503 to "503: Busy, try again" }
                 form["action"] == "get_status" ->
-                    200 to """{"relays":"10100000","count":8,"auto_off":0,"time":1804230249,"time_valid":true,"wifi":true,"ip":"10.0.0.5","heap":30000,"new_field":1}"""
+                    200 to """{"relays":"10100000","count":8,"auto_off":0,"time":1804230249,"time_valid":true,"wifi":true,"ip":"10.0.0.5"$chip,"heap":30000,"new_field":1}"""
                 form["action"] == "selectAll" -> 200 to """[{"id":2,"rt":705,"tp":2,"rp":1,"rl":"1x0"},{"id":1,"rt":15,"tp":2,"rp":0,"rl":"x1"}]"""
                 form["action"] == "recordLimit" -> 200 to "20"
                 form["action"] == "appendScenario" && form["rt"] == "9999" -> 409 to "409: Too many schedules"
@@ -144,10 +154,58 @@ class DeviceClientTest {
         assertNotNull(found)
         assertTrue(found!!.configured)
         assertTrue(found.needsPassword)
+        assertEquals(123456L, found.chipId)
         password = ""
         assertEquals(8, client.probe(address)?.relayCount)
+        chipId = null
+        assertNull(client.probe(address)?.chipId)
         server.stop(0)
         assertNull(client.probe(address, timeoutMs = 200))
+    }
+
+    @Test
+    fun onlyTheControllerMeantActs() = runBlocking {
+        assertEquals(123456L, client.status(endpoint).chipId)
+        assertNull(chipIds.last())
+        assertEquals(8, client.status(endpoint.copy(chipId = 123456)).count)
+        assertEquals("123456", chipIds.last())
+        for (call in listOf<suspend () -> Unit>(
+            { client.status(endpoint.copy(chipId = 654321)) },
+            { client.setRelay(endpoint.copy(chipId = 654321), 1, true) },
+            { client.status(Endpoint(address, "another password", 654321)) },
+        )) {
+            try {
+                call()
+                fail()
+            } catch (e: DeviceException) {
+                assertEquals(DeviceException.Reason.OTHER_DEVICE, e.reason)
+            }
+        }
+        chipId = null  // older firmware ignores the chip ID it is sent, but does not report one either
+        try {
+            client.status(endpoint.copy(chipId = 123456))
+            fail()
+        } catch (e: DeviceException) {
+            assertEquals(DeviceException.Reason.OTHER_DEVICE, e.reason)
+        }
+        assertNull(client.status(endpoint).chipId)
+    }
+
+    @Test
+    fun findsControllersByChipId() = runBlocking {
+        val closed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).run { val a = "127.0.0.1:${this.address.port}"; stop(0); a }
+        assertEquals(mapOf(123456L to address), findControllers(client, listOf(closed, address), setOf(123456L, 7L)))
+        assertEquals(emptyMap<Long, String>(), findControllers(client, listOf(closed, address), setOf(7L)))
+    }
+
+    @Test
+    fun searchesOnlyTheNetworkControllersWereOn() {
+        val home = LanNetwork.searchAddresses("192.168.100.7", listOf("10.0.0.3", "192.168.100.123"))
+        assertEquals((1..254).filter { it != 7 }.map { "192.168.100.$it" }, home)
+        assertEquals(emptyList<String>(), LanNetwork.searchAddresses("192.168.10.7", listOf("192.168.1.40")))
+        assertEquals(emptyList<String>(), LanNetwork.searchAddresses(null, listOf("192.168.1.40")))
+        assertEquals(listOf("192.168.2.1"), LanNetwork.searchAddresses("192.168.2.100", listOf("192.168.2.1")))
+        assertEquals(253, LanNetwork.searchAddresses("10.0.2.16", listOf("10.0.2.2:8080")).size)
     }
 
     @Test

@@ -10,8 +10,11 @@ import java.net.URL
 import java.net.URLEncoder
 import java.time.LocalDateTime
 
-/** Where a controller is, and its access password ("" if it has none). */
-data class Endpoint(val address: String, val key: String = "")
+/**
+ * Where a controller is, and its access password ("" if it has none). With [chipId], only that controller acts on
+ * requests: another one that has taken over the address refuses them.
+ */
+data class Endpoint(val address: String, val key: String = "", val chipId: Long? = null)
 
 class DeviceException(val reason: Reason, message: String, cause: Throwable? = null) : Exception(message, cause) {
     enum class Reason {
@@ -29,6 +32,9 @@ class DeviceException(val reason: Reason, message: String, cause: Throwable? = n
 
         /** The schedule is gone (404). */
         NOT_FOUND,
+
+        /** Another controller answers at the address (412, or a status without the expected chip ID). */
+        OTHER_DEVICE,
 
         /** Any other refusal, or a reply that makes no sense. */
         REFUSED,
@@ -57,8 +63,14 @@ class DeviceClient(
         isLenient = true
     }
 
-    suspend fun status(endpoint: Endpoint): DeviceStatus =
-        decode(post(endpoint, "/command", "action" to "get_status"))
+    suspend fun status(endpoint: Endpoint): DeviceStatus {
+        val status = decode<DeviceStatus>(post(endpoint, "/command", "action" to "get_status"))
+        // Firmware that knows its chip ID refuses requests meant for another device; older firmware reports none.
+        if (endpoint.chipId != null && status.chipId != endpoint.chipId) {
+            throw DeviceException(DeviceException.Reason.OTHER_DEVICE, "Chip ID ${status.chipId}, not ${endpoint.chipId}")
+        }
+        return status
+    }
 
     /** [relay] counts from 1. */
     suspend fun setRelay(endpoint: Endpoint, relay: Int, on: Boolean) =
@@ -112,18 +124,21 @@ class DeviceClient(
      */
     suspend fun probe(address: String, timeoutMs: Int = 800): ProbeResult? = withContext(Dispatchers.IO) {
         try {
-            val (code, body) = exchange(Endpoint(address), "/config", emptyList(), timeoutMs, timeoutMs, method = "GET")
+            val (code, body, chipId) = exchange(Endpoint(address), "/config", emptyList(), timeoutMs, timeoutMs, method = "GET")
             val configured = body.trim()
             if (code != 200 || (configured != "0" && configured != "1")) return@withContext null
             val (statusCode, statusBody) = exchange(
                 Endpoint(address), "/command", listOf("action" to "get_status"), timeoutMs, timeoutMs * 2,
             )
             when {
-                statusCode == 401 -> ProbeResult(address, configured == "1", needsPassword = true)
-                statusCode == 200 && "\"relays\"" in statusBody -> ProbeResult(
-                    address, configured == "1", needsPassword = false,
-                    relayCount = runCatching { decode<DeviceStatus>(statusBody).count }.getOrNull(),
-                )
+                statusCode == 401 -> ProbeResult(address, configured == "1", needsPassword = true, chipId = chipId)
+                statusCode == 200 && "\"relays\"" in statusBody -> {
+                    val status = runCatching { decode<DeviceStatus>(statusBody) }.getOrNull()
+                    ProbeResult(
+                        address, configured == "1", needsPassword = false,
+                        relayCount = status?.count, chipId = chipId ?: status?.chipId,
+                    )
+                }
                 else -> null
             }
         } catch (_: IOException) {
@@ -165,6 +180,7 @@ class DeviceClient(
                     401 -> throw DeviceException(DeviceException.Reason.WRONG_PASSWORD, body)
                     404 -> throw DeviceException(DeviceException.Reason.NOT_FOUND, body)
                     409 -> throw DeviceException(DeviceException.Reason.TOO_MANY_SCHEDULES, body)
+                    412 -> throw DeviceException(DeviceException.Reason.OTHER_DEVICE, body)
                     else -> throw DeviceException(DeviceException.Reason.REFUSED, "$code $body")
                 }
             }
@@ -178,7 +194,7 @@ class DeviceClient(
         connectTimeout: Int,
         readTimeout: Int,
         method: String = "POST",
-    ): Pair<Int, String> {
+    ): Reply {
         val connection = connector.open(URL(baseUrl(endpoint.address) + path))
         try {
             connection.connectTimeout = connectTimeout
@@ -187,6 +203,7 @@ class DeviceClient(
             connection.instanceFollowRedirects = false
             connection.requestMethod = method
             if (endpoint.key.isNotEmpty()) connection.setRequestProperty("X-Access-Key", endpoint.key)
+            endpoint.chipId?.let { connection.setRequestProperty(CHIP_ID_HEADER, it.toString()) }
             if (method == "POST") {
                 val form = params.joinToString("&") { (k, v) -> encode(k) + "=" + encode(v) }.toByteArray()
                 connection.doOutput = true
@@ -197,7 +214,7 @@ class DeviceClient(
             val code = connection.responseCode
             val stream = if (code >= 400) connection.errorStream else connection.inputStream
             val body = stream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
-            return code to body
+            return Reply(code, body, connection.getHeaderField(CHIP_ID_HEADER)?.trim()?.toLongOrNull())
         } finally {
             connection.disconnect()
         }
@@ -205,7 +222,12 @@ class DeviceClient(
 
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
 
+    /** [chipId] as the device tells it in a header: `/config` has it even without the access password. */
+    private data class Reply(val code: Int, val body: String, val chipId: Long?)
+
     companion object {
+        private const val CHIP_ID_HEADER = "X-Chip-Id"
+
         /** Accepts `192.168.1.40`, `192.168.1.40:8080` or a full `http://` address. */
         fun baseUrl(address: String): String {
             val trimmed = address.trim().trimEnd('/')
@@ -224,4 +246,6 @@ data class ProbeResult(
     val configured: Boolean,
     val needsPassword: Boolean,
     val relayCount: Int? = null,
+    /** Null for firmware that does not tell it. */
+    val chipId: Long? = null,
 )

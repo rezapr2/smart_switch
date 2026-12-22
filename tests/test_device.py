@@ -730,6 +730,25 @@ class DeviceTest(Device):
         self.assertEqual(self.request("/command", {"action": "set_on", "value": 2, "key": KEY}, "POST"), (200, "true"))
         self.assertEqual(self.outputs(), "11000000")
 
+    def test_chip_id_tells_devices_apart(self):
+        self.boot_configured()
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection.request("GET", "/config")  # needs no access password
+        response = connection.getresponse()
+        self.assertEqual((response.status, response.read().decode()), (200, "1"))
+        self.assertEqual(response.getheader("X-Chip-Id"), "123456")
+        connection.close()
+        self.assertEqual(self.status()["chip_id"], 123456)
+
+        this, other = {"X-Access-Key": KEY, "X-Chip-Id": "123456"}, {"X-Access-Key": KEY, "X-Chip-Id": "654321"}
+        self.assertEqual(self.request("/command", {"action": "set_on", "value": 1}, "POST", this), (200, "true"))
+        for path, args in (("/command", {"action": "set_on", "value": 2}), ("/db", {"action": "deleteAll"}),
+                           ("/command", {"action": "get_status"})):
+            self.assertEqual(self.request(path, args, "POST", other)[0], 412, path)
+            # Refused as another device before the password is checked: the app then looks for its own.
+            self.assertEqual(self.request(path, args, "POST", {"X-Chip-Id": "654321"})[0], 412, path)
+        self.assertEqual(self.outputs(), "10000000")
+
     def test_open_device_refuses_other_web_sites(self):
         self.boot_configured(acp="")
         for header in ("Origin", "Referer"):

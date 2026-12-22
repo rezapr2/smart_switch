@@ -437,3 +437,25 @@ identical build, so call `ota.sign` + `Device.request` directly), then use
 **Verified after the USB flash:** the panel runs `a3096a63` (no `/diag`, `"modules": false`).
 Re-sending that image over Wi-Fi with the new key was accepted (202), installed, and the panel
 came back after ~15 s ("Software/System restart", no crashes). Wi-Fi updates work from here on.
+
+### Finding a controller again by chip ID
+
+With several controllers, a router restart can give them new addresses, or swap two of them.
+Now the firmware reports `chip_id` in `get_status` and an `X-Chip-Id` header on `/config`,
+which needs no password. It refuses with `412` any request whose `X-Chip-Id` names another
+chip, before checking the password. The app saves each controller's chip ID on first contact
+and sends it with every request. When a controller is unreachable, or another one answers at
+its address, the app searches the phone's /24 for it by chip ID and saves the new address.
+It only searches when the controller's last address is on that /24, never on other networks.
+Searches repeat after 30 s, doubling to 5 min.
+
+Checked: app unit tests 29/29 (new: `onlyTheControllerMeantActs`, `findsControllersByChipId`,
+`searchesOnlyTheNetworkControllersWereOn`, `HomeTest`), lint, `assembleDebug`; `pio run -e
+standard -e black`; `main.cpp` against the sim headers with `xtensa g++ -fsyntax-only` in both
+variants. The new simulator test `test_chip_id_tells_devices_apart` is written but **not run**
+(no host compiler, as before).
+
+| Env | Build ID | SHA-256 |
+|---|---|---|
+| `standard` | `64a99974` | `71744b7fd5edd07932e06126981aa31512e021f41be89be02579be14d130f881` — not flashed yet |
+| `black` | `91c28daf` | `b16ed3633a5bf61301281b7fad5c94a09ff26ff2e001d9de90a10374e7912703` |

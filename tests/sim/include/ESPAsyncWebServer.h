@@ -42,6 +42,9 @@ class AsyncWebServerRequest {
   AsyncWebServerResponse *beginResponse(int c, const char *t, const uint8_t *d, size_t n) {
     return new AsyncWebServerResponse{c, t, std::string((const char *)d, n), ""};
   }
+  AsyncWebServerResponse *beginResponse(int c, const char *t, const char *b) {
+    return new AsyncWebServerResponse{c, t, b, ""};
+  }
   void send(AsyncWebServerResponse *r) {
     send(r->code, r->type.c_str(), "");
     body = r->body;

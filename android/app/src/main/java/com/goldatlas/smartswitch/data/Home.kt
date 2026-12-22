@@ -45,6 +45,15 @@ data class Home(
         )
     }
 
+    /** Moves each controller whose chip ID is in [addresses] to the address given for it. */
+    fun withAddresses(addresses: Map<Long, String>) = copy(
+        controllers = controllers.map { c -> c.chipId?.let(addresses::get)?.let { c.copy(address = it) } ?: c },
+    )
+
+    fun withChipId(controllerId: String, chipId: Long) = copy(
+        controllers = controllers.map { if (it.id == controllerId) it.copy(chipId = chipId) else it },
+    )
+
     fun withoutController(controllerId: String) = copy(
         controllers = controllers.filter { it.id != controllerId },
         switches = switches.filter { it.controllerId != controllerId },
@@ -65,6 +74,11 @@ data class Controller(
     /** `192.168.1.40`, or with a port: `192.168.1.40:8080`. */
     val address: String,
     val relayCount: Int = 0,
+    /**
+     * Learnt from the controller once it answers; null until then, and for older firmware. Requests carry it, so that
+     * another controller that has taken over the address refuses them, and the app finds this one again by it.
+     */
+    val chipId: Long? = null,
 )
 
 @Serializable

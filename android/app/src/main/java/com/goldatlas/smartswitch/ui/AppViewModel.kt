@@ -23,6 +23,7 @@ import com.goldatlas.smartswitch.device.ProbeResult
 import com.goldatlas.smartswitch.device.RelayPattern
 import com.goldatlas.smartswitch.device.Schedule
 import com.goldatlas.smartswitch.device.SwitchSchedules
+import com.goldatlas.smartswitch.device.findControllers
 import com.goldatlas.smartswitch.device.scanForControllers
 import com.goldatlas.smartswitch.voice.VoiceCommand
 import com.goldatlas.smartswitch.voice.VoiceCommandParser
@@ -55,6 +56,8 @@ data class Live(
     val schedules: List<Schedule>? = null,
     val scheduleLimit: Int? = null,
     val schedulesError: DeviceException.Reason? = null,
+    /** Being looked for on the Wi-Fi network, as it no longer answers at its address. */
+    val searching: Boolean = false,
 ) {
     val online: Boolean get() = status != null && error == null
 
@@ -133,9 +136,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Polls the controllers while the app is on screen. */
     fun setActive(active: Boolean) {
         pollJob?.cancel()
+        if (active) {
+            searchAt = 0
+            searchWait = SEARCH_FIRST_WAIT_MS
+        }
         pollJob = if (!active) null else viewModelScope.launch {
             while (isActive) {
                 refreshAll()
+                searchForLost()
                 delay(POLL_MS)
             }
         }
@@ -154,6 +162,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val controller = home.value.controller(controllerId)
             if (controller != null && status.count > 0 && status.count != controller.relayCount) {
                 updateHome { it.withRelayCount(controllerId, status.count) }
+            }
+            if (controller != null && controller.chipId == null && status.chipId != null) {
+                updateHome { it.withChipId(controllerId, status.chipId) }
             }
             if (DeviceTime.needsSync(status.timeValid, status.time, localNow)) {
                 try {
@@ -386,7 +397,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         store.saveSecrets(secrets)
         updateHome { h ->
             val existing = h.controller(controllerId)
-            val controller = Controller(controllerId, name.trim(), address.trim(), existing?.relayCount ?: 0)
+            val chipId = when {
+                status != null -> status.chipId
+                existing?.address == address.trim() -> existing.chipId
+                else -> null  // another address may be another controller: learnt when it answers
+            }
+            val controller = Controller(controllerId, name.trim(), address.trim(), existing?.relayCount ?: 0, chipId)
             val updated = if (existing == null) h.copy(controllers = h.controllers + controller)
             else h.copy(controllers = h.controllers.map { if (it.id == controllerId) controller else it })
             val count = status?.count ?: controller.relayCount.takeIf { it > 0 } ?: 0
@@ -431,6 +447,43 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         scanJob?.cancel()
     }
 
+    // ---- Finding controllers that moved ----
+
+    private var searchJob: Job? = null
+    private var searchAt = 0L
+    private var searchWait = SEARCH_FIRST_WAIT_MS
+
+    /**
+     * Looks on the Wi-Fi network, by chip ID, for the controllers that no longer answer at their address (the router
+     * gave them another, maybe to another controller), and keeps their new address. Waits longer and longer between
+     * searches while none has moved.
+     */
+    private fun searchForLost() {
+        if (searchJob?.isActive == true || SystemClock.elapsedRealtime() < searchAt) return
+        val lost = home.value.controllers.filter { c ->
+            val error = live.value[c.id]?.error
+            c.chipId != null && (error == DeviceException.Reason.UNREACHABLE || error == DeviceException.Reason.OTHER_DEVICE)
+        }
+        val addresses = lan.searchAddresses(lost.map { it.address })
+        if (addresses.isEmpty()) return
+        searchJob = viewModelScope.launch {
+            lost.forEach { c -> setLive(c.id) { it.copy(searching = true) } }
+            val found = try {
+                findControllers(client, addresses, lost.mapNotNull { it.chipId }.toSet())
+            } finally {
+                lost.forEach { c -> setLive(c.id) { it.copy(searching = false) } }
+            }
+            val moved = lost.filter { c -> c.chipId?.let(found::get).let { it != null && it != c.address } }
+            if (moved.isNotEmpty()) {
+                updateHome { it.withAddresses(found) }
+                searchWait = SEARCH_FIRST_WAIT_MS
+            }
+            searchAt = SystemClock.elapsedRealtime() + searchWait
+            if (moved.isEmpty()) searchWait = minOf(searchWait * 2, SEARCH_MAX_WAIT_MS)
+            moved.map { c -> launch { refreshStatus(c.id) } }.joinAll()
+        }
+    }
+
     fun switchName(info: SwitchInfo): String =
         info.name.ifBlank { getApplication<Application>().getString(R.string.switch_default_name, info.relay) }
 
@@ -449,7 +502,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val controller = home.value.controller(controllerId)
             ?: throw DeviceException(DeviceException.Reason.NOT_FOUND, "No such controller")
         val lock = locks.getOrPut(controllerId) { Mutex() }
-        return lock.withLock { block(Endpoint(controller.address, secrets[controllerId].orEmpty())) }
+        return lock.withLock {
+            // As it is now: the address may have changed while waiting.
+            val c = home.value.controller(controllerId) ?: controller
+            block(Endpoint(c.address, secrets[controllerId].orEmpty(), c.chipId))
+        }
     }
 
     private fun send(message: UiMessage) {
@@ -459,6 +516,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val POLL_MS = 3_000L
         private const val SCHEDULE_SETTLE_MS = 400L
+        private const val SEARCH_FIRST_WAIT_MS = 30_000L
+        private const val SEARCH_MAX_WAIT_MS = 5 * 60_000L
 
         fun reasonMessage(reason: DeviceException.Reason) = UiMessage(reasonText(reason))
 
@@ -469,6 +528,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             DeviceException.Reason.BUSY -> R.string.error_busy
             DeviceException.Reason.TOO_MANY_SCHEDULES -> R.string.error_too_many_schedules
             DeviceException.Reason.NOT_FOUND -> R.string.error_not_found
+            DeviceException.Reason.OTHER_DEVICE -> R.string.error_other_device
             DeviceException.Reason.REFUSED -> R.string.error_refused
         }
     }

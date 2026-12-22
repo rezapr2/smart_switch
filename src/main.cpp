@@ -823,8 +823,23 @@ bool hasAccessPassword(AsyncWebServerRequest *request) {
          secretsMatch(config.acp, request->arg("key").c_str());
 }
 
+// Tells this device apart from others, also in its setup Wi-Fi's name. The app finds a
+// controller again by it when the router gives it another address.
+const char *chipId() {
+  static char text[11] = "";
+  if (!text[0]) snprintf(text, sizeof(text), "%lu", (unsigned long)ESP.getChipId());
+  return text;
+}
+
 // Replies and returns false if the request must not be carried out.
 bool authorize(AsyncWebServerRequest *request) {
+  // The app names the device it means: when another one has taken over its address, this
+  // one must not act on it.
+  const String &meant = request->header("X-Chip-Id");
+  if (meant.length() && strcmp(meant.c_str(), chipId()) != 0) {
+    reply(request, 412, "412: Another device");
+    return false;
+  }
   if (config.acp[0]) {
     if (hasAccessPassword(request)) return true;
     reply(request, 401, "401: Access password required");
@@ -852,6 +867,7 @@ void sendStatus(AsyncWebServerRequest *request) {
   doc["time_valid"] = clockValid;
   doc["wifi"] = WiFi.status() == WL_CONNECTED;
   doc["ip"] = WiFi.localIP().toString();
+  doc["chip_id"] = ESP.getChipId();
   doc["heap"] = ESP.getFreeHeap();
   doc["heap_low"] = lowestHeap;
   doc["uptime"] = uptime;
@@ -1162,7 +1178,9 @@ class LargeRequestHandler : public AsyncWebHandler {
 void startServer() {
   server.addHandler(new LargeRequestHandler());  // first, to see every request
   server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(200, "application/json", configured ? "1" : "0");
+    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", configured ? "1" : "0");
+    response->addHeader("X-Chip-Id", chipId());  // for finding devices without their access password
+    request->send(response);
   });
   server.on("/configsave", HTTP_POST, handleConfigSave);
   server.on("/networks", HTTP_GET, handleNetworks);

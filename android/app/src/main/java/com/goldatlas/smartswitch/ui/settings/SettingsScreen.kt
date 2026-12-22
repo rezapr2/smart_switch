@@ -221,6 +221,7 @@ private fun ControllerCard(controller: Controller, state: AppState, viewModel: A
                             when {
                                 online -> stringResource(R.string.online_at, controller.address)
                                 state.isConnecting(controller.id) -> stringResource(R.string.connecting)
+                                live?.searching == true -> stringResource(R.string.searching_for_controller)
                                 else -> live?.error?.let { stringResource(AppViewModel.reasonText(it)) } ?: stringResource(R.string.offline)
                             },
                             style = MaterialTheme.typography.bodySmall,

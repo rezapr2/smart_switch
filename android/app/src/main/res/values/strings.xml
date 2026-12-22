@@ -218,6 +218,7 @@
     <string name="found_needs_password">Asks for an access password</string>
     <string name="found_no_password">No access password</string>
     <string name="found_not_set_up">Not set up yet</string>
+    <string name="found_added">Already added as %s</string>
     <string name="address">Address</string>
     <string name="address_help">The controller’s IP address on your Wi-Fi, or %s on its own Wi-Fi</string>
     <string name="access_password">Access password</string>
@@ -240,6 +241,8 @@
     <string name="error_too_many_schedules">The controller can’t keep any more schedules.</string>
     <string name="error_not_found">That schedule is gone.</string>
     <string name="error_refused">The controller refused that.</string>
+    <string name="error_other_device">Another controller now has this one’s address.</string>
+    <string name="searching_for_controller">Looking for it on the Wi-Fi…</string>
 
     <!-- Icons -->
     <string name="icon_light">Light</string>

@@ -21,6 +21,8 @@ data class DeviceStatus(
     /** Whether the device is connected to the home Wi-Fi. */
     val wifi: Boolean = false,
     val ip: String = "",
+    /** Tells controllers apart wherever they are on the network. Null from older firmware. */
+    @SerialName("chip_id") val chipId: Long? = null,
     val heap: Long = 0,
     @SerialName("heap_low") val heapLow: Long = 0,
     val uptime: Long = 0,

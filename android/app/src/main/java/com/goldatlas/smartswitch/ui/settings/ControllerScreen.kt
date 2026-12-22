@@ -146,8 +146,10 @@ fun ControllerScreen(id: String, state: AppState, viewModel: AppViewModel, onBac
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(found.address, style = MaterialTheme.typography.titleSmall)
+                                    val added = found.chipId?.let { id -> state.home.controllers.firstOrNull { it.chipId == id } }
                                     Text(
-                                        stringResource(
+                                        if (added != null) stringResource(R.string.found_added, added.name)
+                                        else stringResource(
                                             when {
                                                 !found.configured -> R.string.found_not_set_up
                                                 found.needsPassword -> R.string.found_needs_password

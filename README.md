@@ -126,6 +126,12 @@ Send the access password with every request, as an `X-Access-Key` header or a `k
 parameter. Without it the reply is `401`. Devices set up without an access password,
 or with older firmware, need none.
 
+A request can also name the device it is meant for, by its chip ID in an `X-Chip-Id`
+header. Any other device replies `412` and does nothing, even without the password. The app
+sends it, so that a device which has taken over another's address is never switched by
+mistake. The chip ID is `chip_id` in `get_status`, and the number in the setup Wi-Fi's
+name `GoldAtlas_…`.
+
 Parameters go in the query string or a form body. Commands reply `true`; errors reply
 with a 4xx or 5xx status. `503` means busy: try again. Requests are limited to 4 KB.
 
@@ -134,7 +140,7 @@ with a 4xx or 5xx status. `503` means busy: try again. Requests are limited to 4
 | `action` | Parameters | Result |
 |---|---|---|
 | `set_on`, `set_off` | `value`: relay number from 1, or `all` | Switches relays |
-| `get_status` | | JSON: relay states, clock, Wi-Fi, free memory; `modules` is false where the number of relays is fixed (the touch panel) |
+| `get_status` | | JSON: relay states, clock, Wi-Fi, chip ID, free memory; `modules` is false where the number of relays is fixed (the touch panel) |
 | `get_device_time` | `type`: `unix` or `date` | Time, or `year/month/day-hour:minute` |
 | `set_datetime` | `year` `month` `day` `hour` `minute` `second`, optional `tz` | Sets the clock (local time) |
 
@@ -171,7 +177,7 @@ schedule may be given the same `id`.
 
 | Path | Result |
 |---|---|
-| `/config` | `1` if the device has been set up, otherwise `0` |
+| `/config` | `1` if the device has been set up, otherwise `0`. Needs no password; the `X-Chip-Id` header of the reply is the chip ID, for finding devices |
 | `/networks` | Until the device is set up, JSON list of the Wi-Fi networks in reach. `202` while searching: ask again. `refresh=1` searches anew |
 | `/heap` | Free memory in bytes |
 | `GET /update` | JSON: board type, firmware build, and progress of an update |
@@ -184,6 +190,12 @@ schedule may be given the same `id`.
 commands, sets off-timers and schedules (kept by the controller), and sets the controller's clock (with its time
 zone) automatically when the clock is not set or is off. Switch names, rooms and scenes are kept on the phone;
 access passwords stay out of its backups.
+
+The app knows each controller by its chip ID, from the first time it answers (with firmware that reports `chip_id`). When a
+controller stops answering at its address, or another one answers there, the app searches the phone's Wi-Fi network
+for it, as long as the phone is on the same network as the controller's last address. When it finds the controller,
+it keeps the new address. It searches again after 30 seconds, then waits twice as long each time, up to 5 minutes,
+until it finds the controller.
 
 Needs Android Studio, or a JDK 17+ and the Android SDK:
 
