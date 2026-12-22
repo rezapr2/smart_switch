@@ -11,7 +11,6 @@
 
 typedef uint8_t byte;
 enum { LOW = 0, HIGH = 1, INPUT, OUTPUT, INPUT_PULLUP };
-const int A0 = 17;
 enum { SERIAL_8N1, SERIAL_TX_ONLY };
 #define PROGMEM
 #define pgm_read_byte(p) (*(const uint8_t *)(p))
@@ -44,7 +43,6 @@ void optimistic_yield(uint32_t);
 void pinMode(int pin, int mode);
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
-int analogRead(int pin);
 void configTime(const char *tz, const char *server1, const char *server2 = nullptr, const char *server3 = nullptr);
 bool getLocalTime(struct tm *info, uint32_t ms = 5000);
 

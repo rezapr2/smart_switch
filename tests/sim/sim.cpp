@@ -68,7 +68,6 @@ void pinMode(int pin, int mode) {
   if (mode == INPUT_PULLUP) pins[pin] = HIGH;  // until /__sim?pin= says otherwise
 }
 int digitalRead(int pin) { return pin == SW_Pin ? (buttonDown ? LOW : HIGH) : pins[pin]; }
-int analogRead(int) { return 0; }
 void digitalWrite(int pin, int value) {
   bool rising = value && !pins[pin];
   pins[pin] = value;

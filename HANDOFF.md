@@ -390,6 +390,18 @@ suite itself still not run (no host compiler).
 | `standard` | `f3844ae4` | `205779562058608ed7fba313c9773e508468c0463f14c01eb3853e54bdb9e00c` — all 4 pads, no status LED; **flashed**: user reports pads 1–3 switch their relay and LED, pad 4 not (as expected) |
 | `black` | `e9215d5d` | `b2a88ef7bfe5269f48b83ede2cb51cd93395b41e9b792ab0d26390286d7de7d5` |
 
+Committed and pushed as `1948e78`.
+
+### `/diag` removed
+
+The temporary `/diag` endpoint (read, broadcast, release, setcmp, shift) and its `diagHold` are
+gone, with the simulator's `analogRead`/`A0` stubs that only it used. Without it, pad 4 can still
+be checked from outside: a touch that reaches GPIO0 switches relay 4 (`get_status`).
+
+| Env | Build ID | SHA-256 |
+|---|---|---|
+| `standard` | `12585771` | `656719d69a4df2a13ca85c5948d19a6217a9a7e0d4c05ce7ac5368f13806cbc9` — **awaiting manual USB flash**; the device still runs `f3844ae4` with `/diag` |
+| `black` | `08668d7e` | `8bdcba6e9c53fc619414d38ee4108d860cea70981d92b5fc8a881bc8cfab2d17` |
+
 Next: pad 4 waits on the hardware check above (no firmware change needed once GPIO0 goes low on
-touch). Then: remove `/diag`, drop the module question from the setup page for the panel,
-verify black-board pins, commit.
+touch). Then: drop the module question from the setup page for the panel, verify black-board pins.

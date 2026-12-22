@@ -377,12 +377,9 @@ void setRelay(int index, bool on) {
 // In words, after the 128 bytes that the bootloader uses for updates.
 const uint32_t RESTART_STATE_ADDRESS = 32;
 
-bool diagHold = false;  // temporary output diagnostics; cleared by /diag?action=release
-
 // Always shifts out every possible output, so none is left stale. The last one
 // shifted out ends up first in the chain.
 void writeRelays() {
-  if (diagHold) return;
 #if TOUCH_PANEL
   bool outputs[MAX_RELAYS];
   panelOutputs(relaysShown, outputs);  // the pad LEDs follow the relays as they switch
@@ -936,113 +933,6 @@ void handleCommand(AsyncWebServerRequest *request) {
   else reply(request, 400, "400: Invalid Request");
 }
 
-bool diagPinAllowed(int pin) {
-  return pin == 0 || pin == 2 || pin == 4 || pin == 5 || pin == 12 || pin == 13 || pin == 14 || pin == 15 || pin == 16;
-}
-
-int parseDiagPin(const String &text, int fallback) {
-  if (!text.length()) return fallback;
-  uint32_t pin;
-  if (!parseUint(text.c_str(), 16, pin) || !diagPinAllowed((int)pin)) return -1;
-  return (int)pin;
-}
-
-// Temporary diagnostics for finding the shift register wiring or power problem.
-void handleDiag(AsyncWebServerRequest *request) {
-  if (!authorize(request)) return;
-  const String &action = request->arg("action");
-  if (action == "read") {
-    // With tx=1, TX (GPIO1) is made an input first: no more log output until a restart.
-    if (request->arg("tx") == "1") pinMode(1, INPUT_PULLUP);
-    static const int pins[] = {0, 1, 2, 3, 4, 5, 9, 10, 12, 13, 14, 15, 16};
-    char json[256];
-    size_t n = snprintf(json, sizeof(json), "{");
-    for (int pin : pins)
-      if (n < sizeof(json) - 1)
-        n += snprintf(json + n, sizeof(json) - n, "%s\"%d\":%d", pin == 0 ? "" : ",", pin, digitalRead(pin));
-    if (n < sizeof(json) - 1) snprintf(json + n, sizeof(json) - n, ",\"a0\":%d}", analogRead(A0));
-    request->send(200, "application/json", json);
-    return;
-  }
-  if (action == "broadcast") {
-    // Temporary: drives every candidate pin so the shift register fills and latches
-    // without knowing which pin is data, clock or latch.
-    static const int pins[] = {0, 2, 4, 5, 12, 13, 14, 15, 16};
-    bool level = request->arg("level") != "0";
-    diagHold = true;
-    for (int pin : pins) {
-      pinMode(pin, OUTPUT);
-      digitalWrite(pin, level ? HIGH : LOW);
-    }
-    delay(5);
-    for (int pass = 0; pass < 3; pass++)
-      for (int pin : pins)
-        for (int k = 0; k < 16; k++) {
-          digitalWrite(pin, level ? LOW : HIGH);
-          delayMicroseconds(2);
-          digitalWrite(pin, level ? HIGH : LOW);
-          delayMicroseconds(2);
-        }
-    reply(request, 200, "true");
-    return;
-  }
-  if (action == "release") {
-    diagHold = false;
-    for (int pin : {0, 4, 5, 12, 13, 14, 15, 16})
-      if (pin != SER_Pin && pin != RCLK_Pin && pin != SRCLK_Pin) pinMode(pin, INPUT);
-    pinMode(SER_Pin, OUTPUT);
-    pinMode(RCLK_Pin, OUTPUT);
-    pinMode(SRCLK_Pin, OUTPUT);
-    writeRelays();
-    reply(request, 200, "true");
-    return;
-  }
-  if (action == "setcmp") {
-    // Temporary: correct the saved relay-module count without the setup wizard.
-    uint32_t modules;
-    const String &value = request->arg("value");
-    if (!parseUint(value.c_str(), MAX_MODULES, modules) || modules < 1)
-      return reply(request, 400, "400: Invalid count");
-    configToSave = config;
-    configToSave.cmp = (int)modules;
-    saveConfigAt = millis();
-    saveConfigPending = true;
-    reply(request, 200, "true");
-    return;
-  }
-  if (action == "shift") {
-    int dataPin = parseDiagPin(request->arg("data"), SER_Pin);
-    int latchPin = parseDiagPin(request->arg("latch"), RCLK_Pin);
-    int clockPin = parseDiagPin(request->arg("clock"), SRCLK_Pin);
-    if (dataPin < 0 || latchPin < 0 || clockPin < 0 ||
-        dataPin == latchPin || dataPin == clockPin || latchPin == clockPin)
-      return reply(request, 400, "400: Invalid pin");
-    uint32_t delayUs = 1;
-    if (request->arg("delay_us").length() && !parseUint(request->arg("delay_us").c_str(), 1000, delayUs))
-      return reply(request, 400, "400: Invalid delay");
-    const String &bits = request->arg("bits");
-    if (bits.length() > MAX_RELAYS) return reply(request, 400, "400: Too many bits");
-    diagHold = true;
-    pinMode(dataPin, OUTPUT);
-    pinMode(latchPin, OUTPUT);
-    pinMode(clockPin, OUTPUT);
-    digitalWrite(latchPin, LOW);
-    for (int i = MAX_RELAYS - 1; i >= 0; i--) {
-      bool on = i < (int)bits.length() && bits[i] == '1';
-      digitalWrite(clockPin, LOW);
-      digitalWrite(dataPin, on ? HIGH : LOW);
-      delayMicroseconds(delayUs);
-      digitalWrite(clockPin, HIGH);
-      delayMicroseconds(delayUs);
-    }
-    digitalWrite(latchPin, HIGH);
-    digitalWrite(dataPin, HIGH);
-    reply(request, 200, "true");
-    return;
-  }
-  reply(request, 400, "400: Invalid Request");
-}
-
 String scheduleToJson(unsigned long id, const ScenarioEvent &event) {
   char relaysText[MAX_RELAYS + 1];
   int n = 0;
@@ -1276,7 +1166,6 @@ void startServer() {
   server.on("/configsave", HTTP_POST, handleConfigSave);
   server.on("/networks", HTTP_GET, handleNetworks);
   server.on("/command", HTTP_ANY, handleCommand);
-  server.on("/diag", HTTP_ANY, handleDiag);
   server.on("/db", HTTP_ANY, handleDb);
   server.on("/heap", HTTP_GET, [](AsyncWebServerRequest *request) {
     if (authorize(request)) reply(request, 200, String(ESP.getFreeHeap()));
