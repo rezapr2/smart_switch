@@ -457,5 +457,10 @@ variants. The new simulator test `test_chip_id_tells_devices_apart` is written b
 
 | Env | Build ID | SHA-256 |
 |---|---|---|
-| `standard` | `64a99974` | `71744b7fd5edd07932e06126981aa31512e021f41be89be02579be14d130f881` — not flashed yet |
+| `standard` | `64a99974` | `71744b7fd5edd07932e06126981aa31512e021f41be89be02579be14d130f881` — **flashed** over Wi-Fi |
 | `black` | `91c28daf` | `b16ed3633a5bf61301281b7fad5c94a09ff26ff2e001d9de90a10374e7912703` |
+
+**Verified on the panel** (`192.168.100.123`, updated over Wi-Fi by the user): `/config`
+replies `1` with `X-Chip-Id: 14289468`. `get_status` naming chip `99999999` gets `412` without
+a password; naming `14289468`, or no chip, gets `401` (no password was sent). The app has not
+yet been tried against it.
